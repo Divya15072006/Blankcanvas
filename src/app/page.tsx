@@ -1,68 +1,466 @@
-import Image from "next/image";
+"use client";
 
-export default function Home() {
+import { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Lock,
+  Sparkles,
+  Lightbulb,
+  BookOpen,
+  RotateCcw,
+  Send,
+  AlertCircle,
+} from "lucide-react";
+
+interface Attempt {
+  id: string;
+  explanation: string;
+  score: number;
+  passed: boolean;
+  feedback: string;
+  matchedTerms: string[];
+  missingTerms: string[];
+  misconception: string | null;
+  createdAt: string;
+}
+
+interface ConceptNode {
+  id: string;
+  slug: string;
+  title: string;
+  shortPrompt: string;
+  hint: string;
+  keyTerms: string[];
+  x: number;
+  y: number;
+  status: "LOCKED" | "UNLOCKED" | "MASTERED";
+  bestScore: number;
+  xpReward: number;
+  attempts: Attempt[];
+}
+
+interface ConceptEdge {
+  id: string;
+  fromNodeId: string;
+  toNodeId: string;
+}
+
+interface Subject {
+  id: string;
+  slug: string;
+  title: string;
+  description: string | null;
+  nodes: ConceptNode[];
+  edges: ConceptEdge[];
+}
+
+export default function BlankCanvasPage() {
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [selectedSubjectId, setSelectedSubjectId] = useState<string>("");
+  const [selectedNodeId, setSelectedNodeId] = useState<string>("");
+  const [explanation, setExplanation] = useState("");
+  const [showHint, setShowHint] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [grading, setGrading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [latestFeedback, setLatestFeedback] = useState<{
+    score: number;
+    passed: boolean;
+    feedback: string;
+    matchedTerms: string[];
+    missingTerms: string[];
+    misconception: string | null;
+    unlockedCount: number;
+  } | null>(null);
+
+  async function fetchSubjects() {
+    try {
+      setLoading(true);
+      const res = await fetch("/api/subjects");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to load subjects");
+      setSubjects(data.subjects || []);
+      if (data.subjects?.length && !selectedSubjectId) {
+        const firstSubject = data.subjects[0];
+        setSelectedSubjectId(firstSubject.id);
+        if (firstSubject.nodes?.length) {
+          setSelectedNodeId(firstSubject.nodes[0].id);
+        }
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Could not load data");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    fetchSubjects();
+  }, []);
+
+  const currentSubject = subjects.find((s) => s.id === selectedSubjectId);
+  const currentNode = currentSubject?.nodes.find((n) => n.id === selectedNodeId);
+
+  const masteredCount =
+    currentSubject?.nodes.filter((n) => n.status === "MASTERED").length ?? 0;
+  const totalNodes = currentSubject?.nodes.length ?? 0;
+  const totalXP =
+    currentSubject?.nodes
+      .filter((n) => n.status === "MASTERED")
+      .reduce((sum, n) => sum + n.xpReward, 0) ?? 0;
+
+  async function handleGrade() {
+    if (!currentNode || explanation.trim().length < 10) {
+      setError("Write at least a short sentence explaining the concept.");
+      return;
+    }
+
+    try {
+      setError(null);
+      setGrading(true);
+      const res = await fetch("/api/grade", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          nodeId: currentNode.id,
+          explanation: explanation.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Grading failed");
+
+      setLatestFeedback({
+        ...data.result,
+        unlockedCount: data.unlockedNodeIds?.length ?? 0,
+      });
+
+      // Refresh graph state from PostgreSQL
+      await fetchSubjects();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Grading failed");
+    } finally {
+      setGrading(false);
+    }
+  }
+
+  if (loading && subjects.length === 0) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center text-[#0F294A]">
+        <div className="flex items-center gap-3 text-sm font-medium">
+          <RotateCcw className="w-4 h-4 animate-spin" />
+          Loading your BlankCanvas graph...
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
+      {/* Top Navbar */}
+      <header className="bg-white border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-[#0F294A] text-white flex items-center justify-center font-bold text-sm">
+            BC
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold text-[#0F294A] leading-tight">
+              BlankCanvas
+            </h1>
+            <p className="text-xs text-slate-500">
+              Explain it back in plain English to unlock the next concept
+            </p>
+          </div>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
+
+        <div className="flex items-center gap-3">
+          <div className="bg-slate-100 border border-slate-200 rounded-full px-3.5 py-1.5 text-xs font-medium text-[#0F294A]">
+            Mastered: {masteredCount}/{totalNodes}
+          </div>
+          <div className="bg-emerald-50 border border-emerald-200 rounded-full px-3.5 py-1.5 text-xs font-semibold text-emerald-700">
+            {totalXP} XP
+          </div>
         </div>
+      </header>
+
+      {/* Main Workspace */}
+      <main className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Left: Interactive Prerequisite Graph */}
+        <section className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#0F294A]">
+              <BookOpen className="w-4 h-4" />
+              {currentSubject?.title ?? "Subject Graph"}
+            </div>
+            <span className="text-xs text-slate-500">
+              Click a node to open the explanation drawer
+            </span>
+          </div>
+
+          <div className="relative p-4 flex-1 min-h-[430px] bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:20px_20px]">
+            {currentSubject ? (
+              <svg viewBox="0 0 820 400" className="w-full h-full">
+                {/* Edges */}
+                {currentSubject.edges.map((edge) => {
+                  const from = currentSubject.nodes.find(
+                    (n) => n.id === edge.fromNodeId
+                  );
+                  const to = currentSubject.nodes.find(
+                    (n) => n.id === edge.toNodeId
+                  );
+                  if (!from || !to) return null;
+
+                  const isActive = from.status === "MASTERED";
+                  return (
+                    <line
+                      key={edge.id}
+                      x1={from.x}
+                      y1={from.y}
+                      x2={to.x}
+                      y2={to.y}
+                      stroke={isActive ? "#10b981" : "#cbd5e1"}
+                      strokeWidth={isActive ? 3 : 2}
+                      strokeDasharray={isActive ? "none" : "6 4"}
+                    />
+                  );
+                })}
+
+                {/* Nodes */}
+                {currentSubject.nodes.map((node) => {
+                  const isSelected = node.id === selectedNodeId;
+                  const fill =
+                    node.status === "MASTERED"
+                      ? "#ecfdf5"
+                      : node.status === "UNLOCKED"
+                      ? "#ffffff"
+                      : "#f1f5f9";
+                  const stroke = isSelected
+                    ? "#0F294A"
+                    : node.status === "MASTERED"
+                    ? "#10b981"
+                    : node.status === "UNLOCKED"
+                    ? "#64748b"
+                    : "#cbd5e1";
+
+                  return (
+                    <g
+                      key={node.id}
+                      transform={`translate(${node.x - 88}, ${node.y - 38})`}
+                      onClick={() => {
+                        setSelectedNodeId(node.id);
+                        setLatestFeedback(null);
+                        setExplanation("");
+                        setShowHint(false);
+                        setError(null);
+                      }}
+                      className="cursor-pointer"
+                    >
+                      <rect
+                        width="176"
+                        height="76"
+                        rx="12"
+                        fill={fill}
+                        stroke={stroke}
+                        strokeWidth={isSelected ? 3 : 2}
+                      />
+                      <text
+                        x="14"
+                        y="28"
+                        className="text-[11px] font-semibold uppercase tracking-wide"
+                        fill={
+                          node.status === "MASTERED"
+                            ? "#047857"
+                            : node.status === "UNLOCKED"
+                            ? "#0F294A"
+                            : "#64748b"
+                        }
+                      >
+                        {node.status}
+                      </text>
+                      <text
+                        x="14"
+                        y="50"
+                        className="text-[13px] font-semibold"
+                        fill="#0F172A"
+                      >
+                        {node.title.length > 20
+                          ? node.title.slice(0, 20) + "…"
+                          : node.title}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+            ) : (
+              <div className="h-full flex items-center justify-center text-sm text-slate-500">
+                No subjects found. Run <code>npx tsx prisma/seed.ts</code> first.
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Right: Explain-It-Back Drawer */}
+        <section className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 flex flex-col gap-5">
+          {currentNode ? (
+            <>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full mb-2 ${
+                      currentNode.status === "MASTERED"
+                        ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                        : currentNode.status === "UNLOCKED"
+                        ? "bg-sky-50 text-sky-700 border border-sky-200"
+                        : "bg-slate-100 text-slate-600 border border-slate-200"
+                    }`}
+                  >
+                    {currentNode.status === "MASTERED" ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : currentNode.status === "LOCKED" ? (
+                      <Lock className="w-3.5 h-3.5" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    {currentNode.status}
+                  </span>
+                  <h2 className="text-xl font-semibold text-[#0F294A]">
+                    {currentNode.title}
+                  </h2>
+                  <p className="text-sm text-slate-600 mt-1">
+                    {currentNode.shortPrompt}
+                  </p>
+                </div>
+              </div>
+
+              {currentNode.status === "LOCKED" ? (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 text-sm text-slate-600 flex items-start gap-3">
+                  <Lock className="w-5 h-5 text-slate-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold text-slate-800 mb-1">
+                      This concept is locked
+                    </p>
+                    <p>
+                      Master the previous connected node(s) on the graph to
+                      unlock this topic.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* Hint toggle */}
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setShowHint((prev) => !prev)}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0F294A] hover:underline"
+                    >
+                      <Lightbulb className="w-3.5 h-3.5" />
+                      {showHint ? "Hide hint" : "Need a quick hint?"}
+                    </button>
+                    {showHint && (
+                      <div className="mt-2 bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
+                        {currentNode.hint}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Explanation textarea */}
+                  <div>
+                    <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                      Your plain-English explanation
+                    </label>
+                    <textarea
+                      value={explanation}
+                      onChange={(e) => setExplanation(e.target.value)}
+                      rows={5}
+                      placeholder="Explain it like you're teaching a friend before an exam..."
+                      className="w-full rounded-xl border border-slate-300 px-3.5 py-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                    />
+                  </div>
+
+                  {error && (
+                    <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-3 text-xs flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      {error}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={grading}
+                    onClick={handleGrade}
+                    className="w-full bg-[#0F294A] hover:bg-[#173b69] disabled:opacity-60 text-white font-medium text-sm py-3 rounded-xl flex items-center justify-center gap-2 transition"
+                  >
+                    {grading ? (
+                      <>
+                        <RotateCcw className="w-4 h-4 animate-spin" />
+                        Grading with Gemini...
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" />
+                        Grade My Explanation
+                      </>
+                    )}
+                  </button>
+
+                  {/* Grading Feedback Card */}
+                  {latestFeedback && (
+                    <div
+                      className={`rounded-xl border p-4 space-y-3 ${
+                        latestFeedback.passed
+                          ? "bg-emerald-50 border-emerald-200"
+                          : "bg-amber-50 border-amber-200"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-sm font-semibold text-slate-900">
+                          {latestFeedback.passed
+                            ? "Passed! Node Mastered"
+                            : "Almost there — try again"}
+                        </span>
+                        <span className="text-sm font-bold text-[#0F294A]">
+                          {latestFeedback.score}/100
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-700 leading-relaxed">
+                        {latestFeedback.feedback}
+                      </p>
+
+                      {latestFeedback.unlockedCount > 0 && (
+                        <p className="text-xs font-semibold text-emerald-700">
+                          Unlocked {latestFeedback.unlockedCount} new node(s) on
+                          the graph!
+                        </p>
+                      )}
+
+                      {latestFeedback.missingTerms?.length > 0 && (
+                        <div>
+                          <p className="text-[11px] font-semibold text-slate-600 mb-1">
+                            Try mentioning:
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {latestFeedback.missingTerms.map((term) => (
+                              <span
+                                key={term}
+                                className="text-[11px] bg-white border border-slate-200 px-2 py-0.5 rounded-full text-slate-700"
+                              >
+                                {term}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          ) : (
+            <p className="text-sm text-slate-500">
+              Select a node on the left to start practicing.
+            </p>
+          )}
+        </section>
       </main>
     </div>
   );

@@ -1,0 +1,85 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum NodeStatus {
+  LOCKED
+  UNLOCKED
+  MASTERED
+}
+
+model Subject {
+  id          String        @id @default(cuid())
+  slug        String        @unique
+  title       String
+  description String?
+  createdAt   DateTime      @default(now())
+  nodes       ConceptNode[]
+  edges       ConceptEdge[]
+}
+
+model ConceptNode {
+  id          String     @id @default(cuid())
+  subjectId   String
+  slug        String
+  title       String
+  shortPrompt String
+  hint        String
+  keyTerms    String[]   // Expected concepts Gemini checks for
+  x           Float      // Canvas X coordinate
+  y           Float      // Canvas Y coordinate
+  status      NodeStatus @default(LOCKED)
+  bestScore   Int        @default(0)
+  xpReward    Int        @default(50)
+  orderIndex  Int        @default(0)
+
+  subject     Subject    @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  attempts    ExplanationAttempt[]
+  outEdges    ConceptEdge[] @relation("FromNode")
+  inEdges     ConceptEdge[] @relation("ToNode")
+
+  @@unique([subjectId, slug])
+}
+
+model ConceptEdge {
+  id         String  @id @default(cuid())
+  subjectId  String
+  fromNodeId String
+  toNodeId   String
+
+  subject    Subject     @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  fromNode   ConceptNode @relation("FromNode", fields: [fromNodeId], references: [id], onDelete: Cascade)
+  toNode     ConceptNode @relation("ToNode", fields: [toNodeId], references: [id], onDelete: Cascade)
+
+  @@unique([fromNodeId, toNodeId])
+}
+
+model ExplanationAttempt {
+  id            String   @id @default(cuid())
+  nodeId        String
+  explanation   String   @db.Text
+  score         Int
+  passed        Boolean
+  feedback      String   @db.Text
+  matchedTerms  String[]
+  missingTerms  String[]
+  misconception String?
+  createdAt     DateTime @default(now())
+
+  node ConceptNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+}
+
+model BridgeChallenge {
+  id          String   @id @default(cuid())
+  fromNodeId  String
+  toNodeId    String
+  userBridge  String   @db.Text
+  score       Int
+  feedback    String   @db.Text
+  createdAt   DateTime @default(now())
+}
