@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Lock,
@@ -11,6 +11,8 @@ import {
   Send,
   AlertCircle,
   Link2,
+  Mic,
+  MicOff,
 } from "lucide-react";
 
 interface Attempt {
@@ -55,6 +57,28 @@ interface Subject {
   edges: ConceptEdge[];
 }
 
+interface SpeechRecognitionInstance {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult:
+    | ((event: {
+        resultIndex: number;
+        results: {
+          length: number;
+          [index: number]: {
+            isFinal: boolean;
+            0: { transcript: string };
+          };
+        };
+      }) => void)
+    | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
 export default function BlankCanvasPage() {
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>("");
@@ -77,6 +101,10 @@ export default function BlankCanvasPage() {
     unlockedCount: number;
   } | null>(null);
 
+  // Voice-to-text state
+  const [isListening, setIsListening] = useState(false);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+
   // LinkLab tab state
   const [fromNodeId, setFromNodeId] = useState<string>("");
   const [toNodeId, setToNodeId] = useState<string>("");
@@ -89,6 +117,68 @@ export default function BlankCanvasPage() {
     fromTitle: string;
     toTitle: string;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+    };
+  }, []);
+
+  function toggleListening() {
+    if (isListening) {
+      recognitionRef.current?.stop();
+      setIsListening(false);
+      return;
+    }
+
+    const w = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionInstance;
+      webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+    };
+
+    const SpeechRecognition = w.SpeechRecognition || w.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      setError(
+        "Voice input isn't supported in this browser. Try Chrome or Edge."
+      );
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = "en-US";
+
+    recognition.onresult = (event) => {
+      let finalTranscript = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        if (event.results[i].isFinal) {
+          finalTranscript += event.results[i][0].transcript + " ";
+        }
+      }
+      if (finalTranscript) {
+        setExplanation((prev) =>
+          prev
+            ? `${prev.trimEnd()} ${finalTranscript.trimStart()}`
+            : finalTranscript.trimStart()
+        );
+      }
+    };
+
+    recognition.onerror = () => {
+      setIsListening(false);
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+    };
+
+    setError(null);
+    recognitionRef.current = recognition;
+    recognition.start();
+    setIsListening(true);
+  }
 
   async function fetchSubjects() {
     try {
@@ -120,7 +210,9 @@ export default function BlankCanvasPage() {
   }, []);
 
   const currentSubject = subjects.find((s) => s.id === selectedSubjectId);
-  const currentNode = currentSubject?.nodes.find((n) => n.id === selectedNodeId);
+  const currentNode = currentSubject?.nodes.find(
+    (n) => n.id === selectedNodeId
+  );
 
   const masteredCount =
     currentSubject?.nodes.filter((n) => n.status === "MASTERED").length ?? 0;
@@ -134,6 +226,11 @@ export default function BlankCanvasPage() {
     if (!currentNode || explanation.trim().length < 10) {
       setError("Write at least a short sentence explaining the concept.");
       return;
+    }
+
+    if (isListening) {
+      recognitionRef.current?.stop();
+      setIsListening(false);
     }
 
     try {
@@ -173,7 +270,9 @@ export default function BlankCanvasPage() {
       return;
     }
     if (userBridge.trim().length < 10) {
-      setBridgeError("Write at least a short sentence connecting the two concepts.");
+      setBridgeError(
+        "Write at least a short sentence connecting the two concepts."
+      );
       return;
     }
 
@@ -202,7 +301,9 @@ export default function BlankCanvasPage() {
         toTitle: toNode?.title ?? "Concept B",
       });
     } catch (err: unknown) {
-      setBridgeError(err instanceof Error ? err.message : "Bridge evaluation failed");
+      setBridgeError(
+        err instanceof Error ? err.message : "Bridge evaluation failed"
+      );
     } finally {
       setBridging(false);
     }
@@ -241,6 +342,41 @@ export default function BlankCanvasPage() {
         </div>
 
         <div className="flex items-center gap-3">
+          {subjects.length > 1 && (
+            <select
+              value={selectedSubjectId}
+              onChange={(e) => {
+                if (isListening) {
+                  recognitionRef.current?.stop();
+                  setIsListening(false);
+                }
+                const nextId = e.target.value;
+                setSelectedSubjectId(nextId);
+                const nextSubject = subjects.find((s) => s.id === nextId);
+                if (nextSubject?.nodes?.length) {
+                  setSelectedNodeId(nextSubject.nodes[0].id);
+                  setFromNodeId(nextSubject.nodes[0].id);
+                  setToNodeId(
+                    nextSubject.nodes[1]?.id ?? nextSubject.nodes[0].id
+                  );
+                }
+                setLatestFeedback(null);
+                setBridgeFeedback(null);
+                setExplanation("");
+                setUserBridge("");
+                setShowHint(false);
+                setError(null);
+                setBridgeError(null);
+              }}
+              className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0F294A] focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+            >
+              {subjects.map((subject) => (
+                <option key={subject.id} value={subject.id}>
+                  {subject.title}
+                </option>
+              ))}
+            </select>
+          )}
           <div className="bg-slate-100 border border-slate-200 rounded-full px-3.5 py-1.5 text-xs font-medium text-[#0F294A]">
             Mastered: {masteredCount}/{totalNodes}
           </div>
@@ -314,6 +450,10 @@ export default function BlankCanvasPage() {
                       key={node.id}
                       transform={`translate(${node.x - NODE_W / 2}, ${node.y - NODE_H / 2})`}
                       onClick={() => {
+                        if (isListening) {
+                          recognitionRef.current?.stop();
+                          setIsListening(false);
+                        }
                         setSelectedNodeId(node.id);
                         setActiveTab("explain");
                         setLatestFeedback(null);
@@ -385,7 +525,13 @@ export default function BlankCanvasPage() {
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab("linklab")}
+              onClick={() => {
+                if (isListening) {
+                  recognitionRef.current?.stop();
+                  setIsListening(false);
+                }
+                setActiveTab("linklab");
+              }}
               className={`flex-1 flex items-center justify-center gap-1.5 text-xs font-semibold py-2 rounded-lg transition ${
                 activeTab === "linklab"
                   ? "bg-white text-[#0F294A] shadow-sm"
@@ -463,9 +609,32 @@ export default function BlankCanvasPage() {
 
                     {/* Explanation textarea */}
                     <div>
-                      <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
-                        Your plain-English explanation
-                      </label>
+                      <div className="flex items-center justify-between mb-2">
+                        <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                          Your plain-English explanation
+                        </label>
+                        <button
+                          type="button"
+                          onClick={toggleListening}
+                          className={`inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full border transition ${
+                            isListening
+                              ? "bg-rose-50 text-rose-700 border-rose-200 animate-pulse"
+                              : "bg-slate-50 text-[#0F294A] border-slate-200 hover:bg-slate-100"
+                          }`}
+                        >
+                          {isListening ? (
+                            <>
+                              <MicOff className="w-3.5 h-3.5" />
+                              Stop
+                            </>
+                          ) : (
+                            <>
+                              <Mic className="w-3.5 h-3.5" />
+                              Speak
+                            </>
+                          )}
+                        </button>
+                      </div>
                       <textarea
                         value={explanation}
                         onChange={(e) => setExplanation(e.target.value)}
