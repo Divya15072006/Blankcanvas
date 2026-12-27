@@ -3,7 +3,9 @@ import { z } from "zod";
 import { GoogleGenAI } from "@google/genai";
 import { prisma } from "@/lib/prisma";
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
+
+const MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
 
 const BridgeSchema = z.object({
   fromNodeId: z.string().min(1),
@@ -12,6 +14,68 @@ const BridgeSchema = z.object({
     .string()
     .min(10, "Write at least a short sentence connecting the two concepts."),
 });
+
+interface BridgeEvalResult {
+  score: number;
+  feedback: string;
+}
+
+function localBridgeFallback(
+  fromTitle: string,
+  toTitle: string,
+  userBridge: string
+): BridgeEvalResult {
+  const words = userBridge.trim().split(/\s+/).length;
+  const score = Math.min(85, Math.max(60, 50 + words * 2));
+  return {
+    score,
+    feedback: `Good attempt linking ${fromTitle} and ${toTitle}! (Evaluated with local fallback while Gemini is busy.)`,
+  };
+}
+
+async function evaluateBridge(
+  fromTitle: string,
+  toTitle: string,
+  userBridge: string
+): Promise<BridgeEvalResult> {
+  const prompt = `Evaluate how well a student connected two CS concepts in one sentence.
+Concept A: "${fromTitle}"
+Concept B: "${toTitle}"
+Student's bridge: "${userBridge}"
+
+Return valid JSON with:
+- "score": integer 0 to 100
+- "feedback": 1-2 crisp, encouraging sentences.`;
+
+  for (const model of MODELS) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: { responseMimeType: "application/json" },
+      });
+
+      const parsed = JSON.parse(response.text ?? "{}");
+      const score =
+        typeof parsed.score === "number"
+          ? Math.max(0, Math.min(100, Math.round(parsed.score)))
+          : 70;
+
+      return {
+        score,
+        feedback:
+          typeof parsed.feedback === "string" && parsed.feedback.trim()
+            ? parsed.feedback
+            : "Nice connection between these two concepts!",
+      };
+    } catch (err) {
+      console.warn(`Bridge Gemini model ${model} unavailable, trying next...`, err);
+    }
+  }
+
+  console.warn("All Gemini models unavailable for bridge, using local fallback.");
+  return localBridgeFallback(fromTitle, toTitle, userBridge);
+}
 
 export async function POST(req: Request) {
   try {
@@ -36,23 +100,10 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Nodes not found" }, { status: 404 });
     }
 
-    const prompt = `Evaluate how well a student connected two CS concepts in one sentence.
-Concept A: "${fromNode.title}"
-Concept B: "${toNode.title}"
-Student's bridge: "${userBridge}"
-
-Return valid JSON with:
-- "score": integer 0 to 100
-- "feedback": 1-2 crisp, encouraging sentences.`;
-
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: { responseMimeType: "application/json" },
-    });
-
-    const evalResult = JSON.parse(
-      response.text ?? '{"score": 70, "feedback": "Nice connection!"}'
+    const evalResult = await evaluateBridge(
+      fromNode.title,
+      toNode.title,
+      userBridge
     );
 
     const saved = await prisma.bridgeChallenge.create({

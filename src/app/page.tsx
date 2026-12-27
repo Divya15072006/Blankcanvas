@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Send,
   AlertCircle,
+  Link2,
 } from "lucide-react";
 
 interface Attempt {
@@ -58,6 +59,9 @@ export default function BlankCanvasPage() {
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>("");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
+  const [activeTab, setActiveTab] = useState<"explain" | "linklab">("explain");
+
+  // Explain tab state
   const [explanation, setExplanation] = useState("");
   const [showHint, setShowHint] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -73,6 +77,19 @@ export default function BlankCanvasPage() {
     unlockedCount: number;
   } | null>(null);
 
+  // LinkLab tab state
+  const [fromNodeId, setFromNodeId] = useState<string>("");
+  const [toNodeId, setToNodeId] = useState<string>("");
+  const [userBridge, setUserBridge] = useState("");
+  const [bridging, setBridging] = useState(false);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
+  const [bridgeFeedback, setBridgeFeedback] = useState<{
+    score: number;
+    feedback: string;
+    fromTitle: string;
+    toTitle: string;
+  } | null>(null);
+
   async function fetchSubjects() {
     try {
       setLoading(true);
@@ -85,6 +102,10 @@ export default function BlankCanvasPage() {
         setSelectedSubjectId(firstSubject.id);
         if (firstSubject.nodes?.length) {
           setSelectedNodeId(firstSubject.nodes[0].id);
+          setFromNodeId(firstSubject.nodes[0].id);
+          if (firstSubject.nodes.length > 1) {
+            setToNodeId(firstSubject.nodes[1].id);
+          }
         }
       }
     } catch (err: unknown) {
@@ -134,12 +155,56 @@ export default function BlankCanvasPage() {
         unlockedCount: data.unlockedNodeIds?.length ?? 0,
       });
 
-      // Refresh graph state from PostgreSQL
       await fetchSubjects();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Grading failed");
     } finally {
       setGrading(false);
+    }
+  }
+
+  async function handleBridgeSubmit() {
+    if (!fromNodeId || !toNodeId) {
+      setBridgeError("Select two concepts to connect.");
+      return;
+    }
+    if (fromNodeId === toNodeId) {
+      setBridgeError("Pick two different concepts to build a bridge.");
+      return;
+    }
+    if (userBridge.trim().length < 10) {
+      setBridgeError("Write at least a short sentence connecting the two concepts.");
+      return;
+    }
+
+    const fromNode = currentSubject?.nodes.find((n) => n.id === fromNodeId);
+    const toNode = currentSubject?.nodes.find((n) => n.id === toNodeId);
+
+    try {
+      setBridgeError(null);
+      setBridging(true);
+      const res = await fetch("/api/bridge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fromNodeId,
+          toNodeId,
+          userBridge: userBridge.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to evaluate bridge");
+
+      setBridgeFeedback({
+        score: data.evalResult?.score ?? 0,
+        feedback: data.evalResult?.feedback ?? "Nice connection!",
+        fromTitle: fromNode?.title ?? "Concept A",
+        toTitle: toNode?.title ?? "Concept B",
+      });
+    } catch (err: unknown) {
+      setBridgeError(err instanceof Error ? err.message : "Bridge evaluation failed");
+    } finally {
+      setBridging(false);
     }
   }
 
@@ -153,6 +218,9 @@ export default function BlankCanvasPage() {
       </div>
     );
   }
+
+  const NODE_W = 216;
+  const NODE_H = 76;
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
@@ -198,7 +266,7 @@ export default function BlankCanvasPage() {
 
           <div className="relative p-4 flex-1 min-h-[430px] bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:20px_20px]">
             {currentSubject ? (
-              <svg viewBox="0 0 820 400" className="w-full h-full">
+              <svg viewBox="0 0 860 400" className="w-full h-full">
                 {/* Edges */}
                 {currentSubject.edges.map((edge) => {
                   const from = currentSubject.nodes.find(
@@ -244,9 +312,10 @@ export default function BlankCanvasPage() {
                   return (
                     <g
                       key={node.id}
-                      transform={`translate(${node.x - 88}, ${node.y - 38})`}
+                      transform={`translate(${node.x - NODE_W / 2}, ${node.y - NODE_H / 2})`}
                       onClick={() => {
                         setSelectedNodeId(node.id);
+                        setActiveTab("explain");
                         setLatestFeedback(null);
                         setExplanation("");
                         setShowHint(false);
@@ -255,8 +324,8 @@ export default function BlankCanvasPage() {
                       className="cursor-pointer"
                     >
                       <rect
-                        width="176"
-                        height="76"
+                        width={NODE_W}
+                        height={NODE_H}
                         rx="12"
                         fill={fill}
                         stroke={stroke}
@@ -264,7 +333,7 @@ export default function BlankCanvasPage() {
                       />
                       <text
                         x="14"
-                        y="28"
+                        y="27"
                         className="text-[11px] font-semibold uppercase tracking-wide"
                         fill={
                           node.status === "MASTERED"
@@ -282,8 +351,8 @@ export default function BlankCanvasPage() {
                         className="text-[13px] font-semibold"
                         fill="#0F172A"
                       >
-                        {node.title.length > 20
-                          ? node.title.slice(0, 20) + "…"
+                        {node.title.length > 26
+                          ? node.title.slice(0, 26) + "…"
                           : node.title}
                       </text>
                     </g>
@@ -298,167 +367,306 @@ export default function BlankCanvasPage() {
           </div>
         </section>
 
-        {/* Right: Explain-It-Back Drawer */}
+        {/* Right: Explain-It-Back & LinkLab Drawer */}
         <section className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 flex flex-col gap-5">
-          {currentNode ? (
-            <>
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <span
-                    className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full mb-2 ${
-                      currentNode.status === "MASTERED"
-                        ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                        : currentNode.status === "UNLOCKED"
-                        ? "bg-sky-50 text-sky-700 border border-sky-200"
-                        : "bg-slate-100 text-slate-600 border border-slate-200"
-                    }`}
-                  >
-                    {currentNode.status === "MASTERED" ? (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    ) : currentNode.status === "LOCKED" ? (
-                      <Lock className="w-3.5 h-3.5" />
-                    ) : (
-                      <Sparkles className="w-3.5 h-3.5" />
-                    )}
-                    {currentNode.status}
-                  </span>
-                  <h2 className="text-xl font-semibold text-[#0F294A]">
-                    {currentNode.title}
-                  </h2>
-                  <p className="text-sm text-slate-600 mt-1">
-                    {currentNode.shortPrompt}
-                  </p>
-                </div>
-              </div>
+          {/* Tab Switcher */}
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setActiveTab("explain")}
+              className={`flex-1 flex items-center justify-center gap-1.5 text-xs font-semibold py-2 rounded-lg transition ${
+                activeTab === "explain"
+                  ? "bg-white text-[#0F294A] shadow-sm"
+                  : "text-slate-500 hover:text-slate-700"
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Explain Node
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("linklab")}
+              className={`flex-1 flex items-center justify-center gap-1.5 text-xs font-semibold py-2 rounded-lg transition ${
+                activeTab === "linklab"
+                  ? "bg-white text-[#0F294A] shadow-sm"
+                  : "text-slate-500 hover:text-slate-700"
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              LinkLab
+            </button>
+          </div>
 
-              {currentNode.status === "LOCKED" ? (
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 text-sm text-slate-600 flex items-start gap-3">
-                  <Lock className="w-5 h-5 text-slate-400 shrink-0 mt-0.5" />
+          {activeTab === "explain" ? (
+            currentNode ? (
+              <>
+                <div className="flex items-start justify-between gap-3">
                   <div>
-                    <p className="font-semibold text-slate-800 mb-1">
-                      This concept is locked
-                    </p>
-                    <p>
-                      Master the previous connected node(s) on the graph to
-                      unlock this topic.
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  {/* Hint toggle */}
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setShowHint((prev) => !prev)}
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0F294A] hover:underline"
-                    >
-                      <Lightbulb className="w-3.5 h-3.5" />
-                      {showHint ? "Hide hint" : "Need a quick hint?"}
-                    </button>
-                    {showHint && (
-                      <div className="mt-2 bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
-                        {currentNode.hint}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Explanation textarea */}
-                  <div>
-                    <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
-                      Your plain-English explanation
-                    </label>
-                    <textarea
-                      value={explanation}
-                      onChange={(e) => setExplanation(e.target.value)}
-                      rows={5}
-                      placeholder="Explain it like you're teaching a friend before an exam..."
-                      className="w-full rounded-xl border border-slate-300 px-3.5 py-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
-                    />
-                  </div>
-
-                  {error && (
-                    <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-3 text-xs flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      {error}
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={grading}
-                    onClick={handleGrade}
-                    className="w-full bg-[#0F294A] hover:bg-[#173b69] disabled:opacity-60 text-white font-medium text-sm py-3 rounded-xl flex items-center justify-center gap-2 transition"
-                  >
-                    {grading ? (
-                      <>
-                        <RotateCcw className="w-4 h-4 animate-spin" />
-                        Grading with Gemini...
-                      </>
-                    ) : (
-                      <>
-                        <Send className="w-4 h-4" />
-                        Grade My Explanation
-                      </>
-                    )}
-                  </button>
-
-                  {/* Grading Feedback Card */}
-                  {latestFeedback && (
-                    <div
-                      className={`rounded-xl border p-4 space-y-3 ${
-                        latestFeedback.passed
-                          ? "bg-emerald-50 border-emerald-200"
-                          : "bg-amber-50 border-amber-200"
+                    <span
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full mb-2 ${
+                        currentNode.status === "MASTERED"
+                          ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                          : currentNode.status === "UNLOCKED"
+                          ? "bg-sky-50 text-sky-700 border border-sky-200"
+                          : "bg-slate-100 text-slate-600 border border-slate-200"
                       }`}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="text-sm font-semibold text-slate-900">
-                          {latestFeedback.passed
-                            ? "Passed! Node Mastered"
-                            : "Almost there — try again"}
-                        </span>
-                        <span className="text-sm font-bold text-[#0F294A]">
-                          {latestFeedback.score}/100
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-700 leading-relaxed">
-                        {latestFeedback.feedback}
-                      </p>
-
-                      {latestFeedback.unlockedCount > 0 && (
-                        <p className="text-xs font-semibold text-emerald-700">
-                          Unlocked {latestFeedback.unlockedCount} new node(s) on
-                          the graph!
-                        </p>
+                      {currentNode.status === "MASTERED" ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : currentNode.status === "LOCKED" ? (
+                        <Lock className="w-3.5 h-3.5" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
                       )}
+                      {currentNode.status}
+                    </span>
+                    <h2 className="text-xl font-semibold text-[#0F294A]">
+                      {currentNode.title}
+                    </h2>
+                    <p className="text-sm text-slate-600 mt-1">
+                      {currentNode.shortPrompt}
+                    </p>
+                  </div>
+                </div>
 
-                      {latestFeedback.missingTerms?.length > 0 && (
-                        <div>
-                          <p className="text-[11px] font-semibold text-slate-600 mb-1">
-                            Try mentioning:
-                          </p>
-                          <div className="flex flex-wrap gap-1.5">
-                            {latestFeedback.missingTerms.map((term) => (
-                              <span
-                                key={term}
-                                className="text-[11px] bg-white border border-slate-200 px-2 py-0.5 rounded-full text-slate-700"
-                              >
-                                {term}
-                              </span>
-                            ))}
-                          </div>
+                {currentNode.status === "LOCKED" ? (
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 text-sm text-slate-600 flex items-start gap-3">
+                    <Lock className="w-5 h-5 text-slate-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-semibold text-slate-800 mb-1">
+                        This concept is locked
+                      </p>
+                      <p>
+                        Master the previous connected node(s) on the graph to
+                        unlock this topic.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {/* Hint toggle */}
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setShowHint((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-[#0F294A] hover:underline"
+                      >
+                        <Lightbulb className="w-3.5 h-3.5" />
+                        {showHint ? "Hide hint" : "Need a quick hint?"}
+                      </button>
+                      {showHint && (
+                        <div className="mt-2 bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
+                          {currentNode.hint}
                         </div>
                       )}
                     </div>
-                  )}
-                </>
-              )}
-            </>
+
+                    {/* Explanation textarea */}
+                    <div>
+                      <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                        Your plain-English explanation
+                      </label>
+                      <textarea
+                        value={explanation}
+                        onChange={(e) => setExplanation(e.target.value)}
+                        rows={5}
+                        placeholder="Explain it like you're teaching a friend before an exam..."
+                        className="w-full rounded-xl border border-slate-300 px-3.5 py-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                      />
+                    </div>
+
+                    {error && (
+                      <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-3 text-xs flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        {error}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={grading}
+                      onClick={handleGrade}
+                      className="w-full bg-[#0F294A] hover:bg-[#173b69] disabled:opacity-60 text-white font-medium text-sm py-3 rounded-xl flex items-center justify-center gap-2 transition"
+                    >
+                      {grading ? (
+                        <>
+                          <RotateCcw className="w-4 h-4 animate-spin" />
+                          Grading with Gemini...
+                        </>
+                      ) : (
+                        <>
+                          <Send className="w-4 h-4" />
+                          Grade My Explanation
+                        </>
+                      )}
+                    </button>
+
+                    {/* Grading Feedback Card */}
+                    {latestFeedback && (
+                      <div
+                        className={`rounded-xl border p-4 space-y-3 ${
+                          latestFeedback.passed
+                            ? "bg-emerald-50 border-emerald-200"
+                            : "bg-amber-50 border-amber-200"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-sm font-semibold text-slate-900">
+                            {latestFeedback.passed
+                              ? "Passed! Node Mastered"
+                              : "Almost there — try again"}
+                          </span>
+                          <span className="text-sm font-bold text-[#0F294A]">
+                            {latestFeedback.score}/100
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700 leading-relaxed">
+                          {latestFeedback.feedback}
+                        </p>
+
+                        {latestFeedback.unlockedCount > 0 && (
+                          <p className="text-xs font-semibold text-emerald-700">
+                            Unlocked {latestFeedback.unlockedCount} new node(s) on
+                            the graph!
+                          </p>
+                        )}
+
+                        {latestFeedback.missingTerms?.length > 0 && (
+                          <div>
+                            <p className="text-[11px] font-semibold text-slate-600 mb-1">
+                              Try mentioning:
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {latestFeedback.missingTerms.map((term) => (
+                                <span
+                                  key={term}
+                                  className="text-[11px] bg-white border border-slate-200 px-2 py-0.5 rounded-full text-slate-700"
+                                >
+                                  {term}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
+            ) : (
+              <p className="text-sm text-slate-500">
+                Select a node on the left to start practicing.
+              </p>
+            )
           ) : (
-            <p className="text-sm text-slate-500">
-              Select a node on the left to start practicing.
-            </p>
+            /* LinkLab Bridge Challenge Panel */
+            <div className="flex flex-col gap-4">
+              <div>
+                <h2 className="text-xl font-semibold text-[#0F294A]">
+                  LinkLab Bridge Challenge
+                </h2>
+                <p className="text-sm text-slate-600 mt-1">
+                  Pick two concepts and connect them in one crisp sentence.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                    Concept A
+                  </label>
+                  <select
+                    value={fromNodeId}
+                    onChange={(e) => setFromNodeId(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                  >
+                    {currentSubject?.nodes.map((node) => (
+                      <option key={node.id} value={node.id}>
+                        {node.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                    Concept B
+                  </label>
+                  <select
+                    value={toNodeId}
+                    onChange={(e) => setToNodeId(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                  >
+                    {currentSubject?.nodes.map((node) => (
+                      <option key={node.id} value={node.id}>
+                        {node.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
+                  How do they connect?
+                </label>
+                <textarea
+                  value={userBridge}
+                  onChange={(e) => setUserBridge(e.target.value)}
+                  rows={4}
+                  placeholder="Write one sentence explaining how Concept A supports or relates to Concept B..."
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                />
+              </div>
+
+              {bridgeError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-3 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  {bridgeError}
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={bridging}
+                onClick={handleBridgeSubmit}
+                className="w-full bg-[#0F294A] hover:bg-[#173b69] disabled:opacity-60 text-white font-medium text-sm py-3 rounded-xl flex items-center justify-center gap-2 transition"
+              >
+                {bridging ? (
+                  <>
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                    Evaluating Bridge...
+                  </>
+                ) : (
+                  <>
+                    <Link2 className="w-4 h-4" />
+                    Evaluate Connection
+                  </>
+                )}
+              </button>
+
+              {bridgeFeedback && (
+                <div
+                  className={`rounded-xl border p-4 space-y-2 ${
+                    bridgeFeedback.score >= 70
+                      ? "bg-emerald-50 border-emerald-200"
+                      : "bg-amber-50 border-amber-200"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-700">
+                      {bridgeFeedback.fromTitle} → {bridgeFeedback.toTitle}
+                    </span>
+                    <span className="text-sm font-bold text-[#0F294A]">
+                      {bridgeFeedback.score}/100
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    {bridgeFeedback.feedback}
+                  </p>
+                </div>
+              )}
+            </div>
           )}
         </section>
       </main>
