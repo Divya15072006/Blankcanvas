@@ -13,6 +13,18 @@ enum NodeStatus {
   MASTERED
 }
 
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+
+  progress  UserNodeProgress[]
+  attempts  ExplanationAttempt[]
+  bridges   BridgeChallenge[]
+}
+
 model Subject {
   id          String        @id @default(cuid())
   slug        String        @unique
@@ -33,17 +45,32 @@ model ConceptNode {
   keyTerms    String[]   // Expected concepts Gemini checks for
   x           Float      // Canvas X coordinate
   y           Float      // Canvas Y coordinate
-  status      NodeStatus @default(LOCKED)
+  status      NodeStatus @default(LOCKED) // Default starting state for new users
   bestScore   Int        @default(0)
   xpReward    Int        @default(50)
   orderIndex  Int        @default(0)
 
-  subject     Subject    @relation(fields: [subjectId], references: [id], onDelete: Cascade)
-  attempts    ExplanationAttempt[]
-  outEdges    ConceptEdge[] @relation("FromNode")
-  inEdges     ConceptEdge[] @relation("ToNode")
+  subject      Subject              @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  progress     UserNodeProgress[]
+  attempts     ExplanationAttempt[]
+  outEdges     ConceptEdge[]        @relation("FromNode")
+  inEdges      ConceptEdge[]        @relation("ToNode")
 
   @@unique([subjectId, slug])
+}
+
+model UserNodeProgress {
+  id        String     @id @default(cuid())
+  userId    String
+  nodeId    String
+  status    NodeStatus @default(LOCKED)
+  bestScore Int        @default(0)
+  updatedAt DateTime   @updatedAt
+
+  user User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  node ConceptNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, nodeId])
 }
 
 model ConceptEdge {
@@ -52,15 +79,16 @@ model ConceptEdge {
   fromNodeId String
   toNodeId   String
 
-  subject    Subject     @relation(fields: [subjectId], references: [id], onDelete: Cascade)
-  fromNode   ConceptNode @relation("FromNode", fields: [fromNodeId], references: [id], onDelete: Cascade)
-  toNode     ConceptNode @relation("ToNode", fields: [toNodeId], references: [id], onDelete: Cascade)
+  subject  Subject     @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  fromNode ConceptNode @relation("FromNode", fields: [fromNodeId], references: [id], onDelete: Cascade)
+  toNode   ConceptNode @relation("ToNode", fields: [toNodeId], references: [id], onDelete: Cascade)
 
   @@unique([fromNodeId, toNodeId])
 }
 
 model ExplanationAttempt {
   id            String   @id @default(cuid())
+  userId        String?
   nodeId        String
   explanation   String   @db.Text
   score         Int
@@ -71,15 +99,19 @@ model ExplanationAttempt {
   misconception String?
   createdAt     DateTime @default(now())
 
+  user User?       @relation(fields: [userId], references: [id], onDelete: Cascade)
   node ConceptNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
 }
 
 model BridgeChallenge {
-  id          String   @id @default(cuid())
-  fromNodeId  String
-  toNodeId    String
-  userBridge  String   @db.Text
-  score       Int
-  feedback    String   @db.Text
-  createdAt   DateTime @default(now())
+  id         String   @id @default(cuid())
+  userId     String?
+  fromNodeId String
+  toNodeId   String
+  userBridge String   @db.Text
+  score      Int
+  feedback   String   @db.Text
+  createdAt  DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
 }

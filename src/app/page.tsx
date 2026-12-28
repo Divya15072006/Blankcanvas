@@ -13,7 +13,19 @@ import {
   Link2,
   Mic,
   MicOff,
+  LogOut,
+  User as UserIcon,
+  X,
+  History,
+  Trash2,
+  Plus,
 } from "lucide-react";
+
+interface User {
+  id: string;
+  name: string;
+  email: string;
+}
 
 interface Attempt {
   id: string;
@@ -80,16 +92,34 @@ interface SpeechRecognitionInstance {
 }
 
 export default function BlankCanvasPage() {
+  const [user, setUser] = useState<User | null>(null);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>("");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const [activeTab, setActiveTab] = useState<"explain" | "linklab">("explain");
+
+  // Auth modal state
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authName, setAuthName] = useState("");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Custom Graph Generator modal state
+  const [showGenerateModal, setShowGenerateModal] = useState(false);
+  const [genTitle, setGenTitle] = useState("");
+  const [genSyllabus, setGenSyllabus] = useState("");
+  const [generating, setGenerating] = useState(false);
+  const [genError, setGenError] = useState<string | null>(null);
 
   // Explain tab state
   const [explanation, setExplanation] = useState("");
   const [showHint, setShowHint] = useState(false);
   const [loading, setLoading] = useState(true);
   const [grading, setGrading] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [latestFeedback, setLatestFeedback] = useState<{
     score: number;
@@ -105,7 +135,7 @@ export default function BlankCanvasPage() {
   const [isListening, setIsListening] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
 
-  // LinkLab tab state
+  // LinkLab tab state (Cross-Subject supported)
   const [fromNodeId, setFromNodeId] = useState<string>("");
   const [toNodeId, setToNodeId] = useState<string>("");
   const [userBridge, setUserBridge] = useState("");
@@ -180,15 +210,30 @@ export default function BlankCanvasPage() {
     setIsListening(true);
   }
 
-  async function fetchSubjects() {
+  async function fetchSubjects(focusSubjectId?: string) {
     try {
       setLoading(true);
       const res = await fetch("/api/subjects");
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to load subjects");
-      setSubjects(data.subjects || []);
-      if (data.subjects?.length && !selectedSubjectId) {
-        const firstSubject = data.subjects[0];
+
+      setUser(data.user ?? null);
+      const loadedSubjects: Subject[] = data.subjects || [];
+      setSubjects(loadedSubjects);
+
+      if (focusSubjectId) {
+        const target = loadedSubjects.find((s) => s.id === focusSubjectId);
+        if (target) {
+          setSelectedSubjectId(target.id);
+          if (target.nodes?.length) {
+            setSelectedNodeId(target.nodes[0].id);
+          }
+          return;
+        }
+      }
+
+      if (loadedSubjects.length && !selectedSubjectId) {
+        const firstSubject = loadedSubjects[0];
         setSelectedSubjectId(firstSubject.id);
         if (firstSubject.nodes?.length) {
           setSelectedNodeId(firstSubject.nodes[0].id);
@@ -209,9 +254,127 @@ export default function BlankCanvasPage() {
     fetchSubjects();
   }, []);
 
+  async function handleGenerateGraph(e: React.FormEvent) {
+    e.preventDefault();
+    if (!user) {
+      setShowGenerateModal(false);
+      setAuthMode("login");
+      setShowAuthModal(true);
+      return;
+    }
+
+    setGenError(null);
+    setGenerating(true);
+
+    try {
+      const res = await fetch("/api/subjects/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: genTitle.trim(),
+          syllabus: genSyllabus.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 401) {
+        setShowGenerateModal(false);
+        setAuthMode("login");
+        setShowAuthModal(true);
+        return;
+      }
+      if (!res.ok) throw new Error(data.error || "Failed to generate graph");
+
+      setGenTitle("");
+      setGenSyllabus("");
+      setShowGenerateModal(false);
+      setLatestFeedback(null);
+      setExplanation("");
+      setShowHint(false);
+      setActiveTab("explain");
+
+      await fetchSubjects(data.subjectId);
+    } catch (err: unknown) {
+      setGenError(
+        err instanceof Error ? err.message : "Failed to generate graph"
+      );
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  async function handleAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthLoading(true);
+
+    try {
+      const endpoint =
+        authMode === "login" ? "/api/auth/login" : "/api/auth/register";
+      const payload =
+        authMode === "login"
+          ? { email: authEmail.trim(), password: authPassword }
+          : {
+              name: authName.trim(),
+              email: authEmail.trim(),
+              password: authPassword,
+            };
+
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Authentication failed");
+
+      setUser(data.user);
+      setShowAuthModal(false);
+      setAuthName("");
+      setAuthEmail("");
+      setAuthPassword("");
+      setLatestFeedback(null);
+      setBridgeFeedback(null);
+      setError(null);
+      setBridgeError(null);
+
+      await fetchSubjects();
+    } catch (err: unknown) {
+      setAuthError(
+        err instanceof Error ? err.message : "Authentication failed"
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+      setUser(null);
+      setLatestFeedback(null);
+      setBridgeFeedback(null);
+      setExplanation("");
+      setUserBridge("");
+      setShowHint(false);
+      setError(null);
+      setBridgeError(null);
+      await fetchSubjects();
+    } catch {
+      setError("Failed to sign out.");
+    }
+  }
+
   const currentSubject = subjects.find((s) => s.id === selectedSubjectId);
   const currentNode = currentSubject?.nodes.find(
     (n) => n.id === selectedNodeId
+  );
+
+  // All nodes across all subjects for Cross-Subject LinkLab
+  const allNodes = subjects.flatMap((subject) =>
+    subject.nodes.map((node) => ({
+      ...node,
+      subjectTitle: subject.title,
+    }))
   );
 
   const masteredCount =
@@ -222,7 +385,50 @@ export default function BlankCanvasPage() {
       .filter((n) => n.status === "MASTERED")
       .reduce((sum, n) => sum + n.xpReward, 0) ?? 0;
 
+  async function handleResetProgress() {
+    if (!user) {
+      setAuthMode("login");
+      setAuthError(null);
+      setShowAuthModal(true);
+      return;
+    }
+    if (!currentSubject) return;
+
+    const confirmed = window.confirm(
+      `Reset all your progress and attempts for ${currentSubject.title}?`
+    );
+    if (!confirmed) return;
+
+    try {
+      setResetting(true);
+      setError(null);
+      const res = await fetch("/api/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subjectId: currentSubject.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to reset progress");
+
+      setLatestFeedback(null);
+      setExplanation("");
+      setShowHint(false);
+      await fetchSubjects();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to reset progress");
+    } finally {
+      setResetting(false);
+    }
+  }
+
   async function handleGrade() {
+    if (!user) {
+      setAuthMode("login");
+      setAuthError(null);
+      setShowAuthModal(true);
+      return;
+    }
+
     if (!currentNode || explanation.trim().length < 10) {
       setError("Write at least a short sentence explaining the concept.");
       return;
@@ -245,6 +451,11 @@ export default function BlankCanvasPage() {
         }),
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthMode("login");
+        setShowAuthModal(true);
+        return;
+      }
       if (!res.ok) throw new Error(data.error || "Grading failed");
 
       setLatestFeedback({
@@ -261,6 +472,13 @@ export default function BlankCanvasPage() {
   }
 
   async function handleBridgeSubmit() {
+    if (!user) {
+      setAuthMode("login");
+      setAuthError(null);
+      setShowAuthModal(true);
+      return;
+    }
+
     if (!fromNodeId || !toNodeId) {
       setBridgeError("Select two concepts to connect.");
       return;
@@ -276,8 +494,8 @@ export default function BlankCanvasPage() {
       return;
     }
 
-    const fromNode = currentSubject?.nodes.find((n) => n.id === fromNodeId);
-    const toNode = currentSubject?.nodes.find((n) => n.id === toNodeId);
+    const fromNode = allNodes.find((n) => n.id === fromNodeId);
+    const toNode = allNodes.find((n) => n.id === toNodeId);
 
     try {
       setBridgeError(null);
@@ -292,6 +510,11 @@ export default function BlankCanvasPage() {
         }),
       });
       const data = await res.json();
+      if (res.status === 401) {
+        setAuthMode("login");
+        setShowAuthModal(true);
+        return;
+      }
       if (!res.ok) throw new Error(data.error || "Failed to evaluate bridge");
 
       setBridgeFeedback({
@@ -341,8 +564,8 @@ export default function BlankCanvasPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          {subjects.length > 1 && (
+        <div className="flex flex-wrap items-center gap-3">
+          {subjects.length > 0 && (
             <select
               value={selectedSubjectId}
               onChange={(e) => {
@@ -355,18 +578,11 @@ export default function BlankCanvasPage() {
                 const nextSubject = subjects.find((s) => s.id === nextId);
                 if (nextSubject?.nodes?.length) {
                   setSelectedNodeId(nextSubject.nodes[0].id);
-                  setFromNodeId(nextSubject.nodes[0].id);
-                  setToNodeId(
-                    nextSubject.nodes[1]?.id ?? nextSubject.nodes[0].id
-                  );
                 }
                 setLatestFeedback(null);
-                setBridgeFeedback(null);
                 setExplanation("");
-                setUserBridge("");
                 setShowHint(false);
                 setError(null);
-                setBridgeError(null);
               }}
               className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0F294A] focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
             >
@@ -377,14 +593,82 @@ export default function BlankCanvasPage() {
               ))}
             </select>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (!user) {
+                setAuthMode("login");
+                setAuthError(null);
+                setShowAuthModal(true);
+                return;
+              }
+              setGenError(null);
+              setShowGenerateModal(true);
+            }}
+            className="inline-flex items-center gap-1 rounded-full border border-[#0F294A]/25 bg-sky-50 hover:bg-sky-100 px-3 py-1.5 text-xs font-semibold text-[#0F294A] transition"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            New Graph
+          </button>
+
           <div className="bg-slate-100 border border-slate-200 rounded-full px-3.5 py-1.5 text-xs font-medium text-[#0F294A]">
             Mastered: {masteredCount}/{totalNodes}
           </div>
           <div className="bg-emerald-50 border border-emerald-200 rounded-full px-3.5 py-1.5 text-xs font-semibold text-emerald-700">
             {totalXP} XP
           </div>
+
+          {user ? (
+            <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F294A] bg-sky-50 border border-sky-200 px-3 py-1.5 rounded-full">
+                <UserIcon className="w-3.5 h-3.5" />
+                {user.name}
+              </span>
+              <button
+                type="button"
+                onClick={handleLogout}
+                title="Sign out"
+                className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600 px-2.5 py-1.5 rounded-full border border-slate-200 hover:border-rose-200 hover:bg-rose-50 transition"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign out
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode("login");
+                setAuthError(null);
+                setShowAuthModal(true);
+              }}
+              className="bg-[#0F294A] hover:bg-[#173b69] text-white text-xs font-semibold px-4 py-1.5 rounded-full transition"
+            >
+              Sign In
+            </button>
+          )}
         </div>
       </header>
+
+      {/* Guest banner */}
+      {!user && (
+        <div className="bg-sky-50 border-b border-sky-200 px-6 py-2.5 text-center text-xs text-[#0F294A]">
+          You are viewing the graph in preview mode.{" "}
+          <button
+            type="button"
+            onClick={() => {
+              setAuthMode("register");
+              setAuthError(null);
+              setShowAuthModal(true);
+            }}
+            className="font-semibold underline hover:text-[#173b69]"
+          >
+            Create a free account
+          </button>{" "}
+          to save your own progress, XP, and LinkLab bridges.
+        </div>
+      )}
 
       {/* Main Workspace */}
       <main className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -395,9 +679,22 @@ export default function BlankCanvasPage() {
               <BookOpen className="w-4 h-4" />
               {currentSubject?.title ?? "Subject Graph"}
             </div>
-            <span className="text-xs text-slate-500">
-              Click a node to open the explanation drawer
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-slate-500 hidden sm:inline">
+                Click a node to open the drawer
+              </span>
+              {user && currentSubject && (
+                <button
+                  type="button"
+                  disabled={resetting}
+                  onClick={handleResetProgress}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600 px-2.5 py-1 rounded-lg border border-slate-200 hover:border-rose-200 hover:bg-rose-50 transition"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {resetting ? "Resetting..." : "Reset"}
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="relative p-4 flex-1 min-h-[430px] bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:20px_20px]">
@@ -665,7 +962,9 @@ export default function BlankCanvasPage() {
                       ) : (
                         <>
                           <Send className="w-4 h-4" />
-                          Grade My Explanation
+                          {user
+                            ? "Grade My Explanation"
+                            : "Sign In to Grade Explanation"}
                         </>
                       )}
                     </button>
@@ -719,6 +1018,50 @@ export default function BlankCanvasPage() {
                         )}
                       </div>
                     )}
+
+                    {/* Attempt History */}
+                    {user && currentNode.attempts?.length > 0 && (
+                      <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 flex items-center gap-1.5">
+                            <History className="w-3.5 h-3.5" />
+                            Your Attempts ({currentNode.attempts.length})
+                          </h3>
+                          <span className="text-[11px] font-semibold text-[#0F294A]">
+                            Best: {currentNode.bestScore}/100
+                          </span>
+                        </div>
+                        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                          {currentNode.attempts.map((attempt) => (
+                            <div
+                              key={attempt.id}
+                              className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1"
+                            >
+                              <div className="flex items-center justify-between text-xs">
+                                <span
+                                  className={`font-semibold ${
+                                    attempt.passed
+                                      ? "text-emerald-700"
+                                      : "text-amber-700"
+                                  }`}
+                                >
+                                  {attempt.score}/100 ·{" "}
+                                  {attempt.passed ? "Passed" : "Needs work"}
+                                </span>
+                                <span className="text-[10px] text-slate-400">
+                                  {new Date(
+                                    attempt.createdAt
+                                  ).toLocaleDateString()}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-600 line-clamp-2">
+                                {attempt.explanation}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </>
                 )}
               </>
@@ -728,14 +1071,15 @@ export default function BlankCanvasPage() {
               </p>
             )
           ) : (
-            /* LinkLab Bridge Challenge Panel */
+            /* LinkLab Cross-Subject Bridge Challenge Panel */
             <div className="flex flex-col gap-4">
               <div>
                 <h2 className="text-xl font-semibold text-[#0F294A]">
                   LinkLab Bridge Challenge
                 </h2>
                 <p className="text-sm text-slate-600 mt-1">
-                  Pick two concepts and connect them in one crisp sentence.
+                  Pick any two concepts—even across different subjects—and
+                  connect them in one crisp sentence.
                 </p>
               </div>
 
@@ -749,9 +1093,9 @@ export default function BlankCanvasPage() {
                     onChange={(e) => setFromNodeId(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
                   >
-                    {currentSubject?.nodes.map((node) => (
+                    {allNodes.map((node) => (
                       <option key={node.id} value={node.id}>
-                        {node.title}
+                        [{node.subjectTitle}] {node.title}
                       </option>
                     ))}
                   </select>
@@ -766,9 +1110,9 @@ export default function BlankCanvasPage() {
                     onChange={(e) => setToNodeId(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
                   >
-                    {currentSubject?.nodes.map((node) => (
+                    {allNodes.map((node) => (
                       <option key={node.id} value={node.id}>
-                        {node.title}
+                        [{node.subjectTitle}] {node.title}
                       </option>
                     ))}
                   </select>
@@ -809,7 +1153,9 @@ export default function BlankCanvasPage() {
                 ) : (
                   <>
                     <Link2 className="w-4 h-4" />
-                    Evaluate Connection
+                    {user
+                      ? "Evaluate Connection"
+                      : "Sign In to Evaluate Bridge"}
                   </>
                 )}
               </button>
@@ -839,6 +1185,222 @@ export default function BlankCanvasPage() {
           )}
         </section>
       </main>
+
+      {/* Custom Syllabus / Topic-to-Graph Generator Modal */}
+      {showGenerateModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md p-6 relative">
+            <button
+              type="button"
+              onClick={() => setShowGenerateModal(false)}
+              className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1 rounded-lg"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="mb-5">
+              <div className="w-9 h-9 rounded-lg bg-[#0F294A] text-white flex items-center justify-center mb-3">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <h2 className="text-lg font-semibold text-[#0F294A]">
+                Generate a Custom Graph
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                Enter any subject or paste syllabus topics—Gemini will build a
+                4-node prerequisite path for you.
+              </p>
+            </div>
+
+            <form onSubmit={handleGenerateGraph} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                  Subject Title
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={genTitle}
+                  onChange={(e) => setGenTitle(e.target.value)}
+                  placeholder="e.g. Computer Networks"
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                  Syllabus / Topics (optional)
+                </label>
+                <textarea
+                  rows={4}
+                  value={genSyllabus}
+                  onChange={(e) => setGenSyllabus(e.target.value)}
+                  placeholder="OSI Model, TCP vs UDP, IP Routing, DNS & HTTP..."
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                />
+              </div>
+
+              {genError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-3 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  {genError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={generating}
+                className="w-full bg-[#0F294A] hover:bg-[#173b69] disabled:opacity-60 text-white font-medium text-sm py-2.5 rounded-xl flex items-center justify-center gap-2 transition"
+              >
+                {generating ? (
+                  <>
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                    Generating Graph...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    Build Learning Graph
+                  </>
+                )}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Sign In / Register Modal */}
+      {showAuthModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md p-6 relative">
+            <button
+              type="button"
+              onClick={() => setShowAuthModal(false)}
+              className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1 rounded-lg"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="mb-5">
+              <div className="w-9 h-9 rounded-lg bg-[#0F294A] text-white flex items-center justify-center font-bold text-sm mb-3">
+                BC
+              </div>
+              <h2 className="text-lg font-semibold text-[#0F294A]">
+                {authMode === "login"
+                  ? "Sign in to BlankCanvas"
+                  : "Create your student account"}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                {authMode === "login"
+                  ? "Track your personal concept mastery, XP, and LinkLab history."
+                  : "Your progress is kept private and isolated from other students."}
+              </p>
+            </div>
+
+            <form onSubmit={handleAuthSubmit} className="space-y-4">
+              {authMode === "register" && (
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                    Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={authName}
+                    onChange={(e) => setAuthName(e.target.value)}
+                    placeholder="Divya"
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                  Email
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="student@example.com"
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                  Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder="At least 6 characters"
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                />
+              </div>
+
+              {authError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-3 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  {authError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full bg-[#0F294A] hover:bg-[#173b69] disabled:opacity-60 text-white font-medium text-sm py-2.5 rounded-xl flex items-center justify-center gap-2 transition"
+              >
+                {authLoading ? (
+                  <>
+                    <RotateCcw className="w-4 h-4 animate-spin" />
+                    Please wait...
+                  </>
+                ) : authMode === "login" ? (
+                  "Sign In"
+                ) : (
+                  "Create Account"
+                )}
+              </button>
+            </form>
+
+            <div className="mt-4 pt-4 border-t border-slate-100 text-center text-xs text-slate-600">
+              {authMode === "login" ? (
+                <>
+                  Don&apos;t have an account?{" "}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("register");
+                      setAuthError(null);
+                    }}
+                    className="font-semibold text-[#0F294A] hover:underline"
+                  >
+                    Create one
+                  </button>
+                </>
+              ) : (
+                <>
+                  Already have an account?{" "}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode("login");
+                      setAuthError(null);
+                    }}
+                    className="font-semibold text-[#0F294A] hover:underline"
+                  >
+                    Sign in
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

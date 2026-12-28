@@ -1,19 +1,30 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { NodeStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { gradeExplanation } from "@/lib/gemini";
+import { getSession } from "@/lib/auth";
 
-const GradeSchema = z.object({
+const GradeRequestSchema = z.object({
   nodeId: z.string().min(1),
   explanation: z
     .string()
-    .min(10, "Write at least a sentence explaining the concept."),
+    .trim()
+    .min(10, "Write at least a short sentence explaining the concept."),
 });
 
 export async function POST(req: Request) {
   try {
+    const session = await getSession();
+    if (!session) {
+      return NextResponse.json(
+        { error: "Please sign in to grade explanations and save your progress." },
+        { status: 401 }
+      );
+    }
+
     const body = await req.json();
-    const parsed = GradeSchema.safeParse(body);
+    const parsed = GradeRequestSchema.safeParse(body);
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -29,23 +40,16 @@ export async function POST(req: Request) {
       include: {
         outEdges: {
           include: {
-            toNode: {
-              include: {
-                inEdges: {
-                  include: { fromNode: true },
-                },
-              },
-            },
+            toNode: true,
           },
         },
       },
     });
 
     if (!node) {
-      return NextResponse.json({ error: "Node not found" }, { status: 404 });
+      return NextResponse.json({ error: "Concept node not found" }, { status: 404 });
     }
 
-    // 1. Grade with Gemini
     const result = await gradeExplanation({
       title: node.title,
       prompt: node.shortPrompt,
@@ -53,9 +57,10 @@ export async function POST(req: Request) {
       explanation,
     });
 
-    // 2. Save the attempt
-    const attempt = await prisma.explanationAttempt.create({
+    // Save attempt linked to this user
+    await prisma.explanationAttempt.create({
       data: {
+        userId: session.userId,
         nodeId: node.id,
         explanation,
         score: result.score,
@@ -67,53 +72,86 @@ export async function POST(req: Request) {
       },
     });
 
-    // 3. Update node status & best score
-    const newBestScore = Math.max(node.bestScore, result.score);
-    const newStatus = result.passed ? "MASTERED" : node.status;
-
-    await prisma.conceptNode.update({
-      where: { id: node.id },
-      data: {
-        bestScore: newBestScore,
-        status: newStatus,
+    // Update this user's personal progress on the node
+    const existingProgress = await prisma.userNodeProgress.findUnique({
+      where: {
+        userId_nodeId: {
+          userId: session.userId,
+          nodeId: node.id,
+        },
       },
     });
 
-    // 4. Unlock downstream nodes if all prerequisites are now mastered
-    const unlockedNodeIds: string[] = [];
+    const newBestScore = Math.max(existingProgress?.bestScore ?? 0, result.score);
+    const newStatus: NodeStatus =
+      result.passed || existingProgress?.status === NodeStatus.MASTERED
+        ? NodeStatus.MASTERED
+        : NodeStatus.UNLOCKED;
 
+    await prisma.userNodeProgress.upsert({
+      where: {
+        userId_nodeId: {
+          userId: session.userId,
+          nodeId: node.id,
+        },
+      },
+      update: {
+        status: newStatus,
+        bestScore: newBestScore,
+      },
+      create: {
+        userId: session.userId,
+        nodeId: node.id,
+        status: newStatus,
+        bestScore: newBestScore,
+      },
+    });
+
+    // Unlock downstream nodes for this user if they passed
+    const unlockedNodeIds: string[] = [];
     if (result.passed) {
       for (const edge of node.outEdges) {
-        const target = edge.toNode;
-        if (target.status !== "LOCKED") continue;
+        const targetId = edge.toNodeId;
+        const targetProgress = await prisma.userNodeProgress.findUnique({
+          where: {
+            userId_nodeId: {
+              userId: session.userId,
+              nodeId: targetId,
+            },
+          },
+        });
 
-        const allPrereqsMastered = target.inEdges.every((inEdge) =>
-          inEdge.fromNodeId === node.id
-            ? true
-            : inEdge.fromNode.status === "MASTERED"
-        );
-
-        if (allPrereqsMastered) {
-          await prisma.conceptNode.update({
-            where: { id: target.id },
-            data: { status: "UNLOCKED" },
+        if (!targetProgress || targetProgress.status === NodeStatus.LOCKED) {
+          await prisma.userNodeProgress.upsert({
+            where: {
+              userId_nodeId: {
+                userId: session.userId,
+                nodeId: targetId,
+              },
+            },
+            update: {
+              status: NodeStatus.UNLOCKED,
+            },
+            create: {
+              userId: session.userId,
+              nodeId: targetId,
+              status: NodeStatus.UNLOCKED,
+              bestScore: 0,
+            },
           });
-          unlockedNodeIds.push(target.id);
+          unlockedNodeIds.push(targetId);
         }
       }
     }
 
     return NextResponse.json({
-      attempt,
       result,
-      status: newStatus,
-      bestScore: newBestScore,
       unlockedNodeIds,
     });
   } catch (error) {
     console.error("POST /api/grade error:", error);
     return NextResponse.json(
-      { error: "Grading failed. Check your GEMINI_API_KEY and try again." },
+      { error: "Failed to grade explanation" },
       { status: 500 }
     );
   }

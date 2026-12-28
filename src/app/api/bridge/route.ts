@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { GoogleGenAI } from "@google/genai";
 import { prisma } from "@/lib/prisma";
+import { getSession } from "@/lib/auth";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 
@@ -12,6 +13,7 @@ const BridgeSchema = z.object({
   toNodeId: z.string().min(1),
   userBridge: z
     .string()
+    .trim()
     .min(10, "Write at least a short sentence connecting the two concepts."),
 });
 
@@ -79,6 +81,14 @@ Return valid JSON with:
 
 export async function POST(req: Request) {
   try {
+    const session = await getSession();
+    if (!session) {
+      return NextResponse.json(
+        { error: "Please sign in to evaluate and save bridge challenges." },
+        { status: 401 }
+      );
+    }
+
     const body = await req.json();
     const parsed = BridgeSchema.safeParse(body);
 
@@ -108,6 +118,7 @@ export async function POST(req: Request) {
 
     const saved = await prisma.bridgeChallenge.create({
       data: {
+        userId: session.userId,
         fromNodeId,
         toNodeId,
         userBridge,
