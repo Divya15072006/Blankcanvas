@@ -120,6 +120,7 @@ export default function BlankCanvasPage() {
   const [loading, setLoading] = useState(true);
   const [grading, setGrading] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [deletingSubject, setDeletingSubject] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [latestFeedback, setLatestFeedback] = useState<{
     score: number;
@@ -232,7 +233,11 @@ export default function BlankCanvasPage() {
         }
       }
 
-      if (loadedSubjects.length && !selectedSubjectId) {
+      if (
+        loadedSubjects.length &&
+        (!selectedSubjectId ||
+          !loadedSubjects.some((s) => s.id === selectedSubjectId))
+      ) {
         const firstSubject = loadedSubjects[0];
         setSelectedSubjectId(firstSubject.id);
         if (firstSubject.nodes?.length) {
@@ -369,6 +374,15 @@ export default function BlankCanvasPage() {
     (n) => n.id === selectedNodeId
   );
 
+  const isProtectedSubject = currentSubject
+    ? ["dbms", "operating systems"].includes(
+        currentSubject.title.toLowerCase()
+      ) ||
+      ["dbms", "operating-systems", "os"].includes(
+        currentSubject.slug.toLowerCase()
+      )
+    : true;
+
   // All nodes across all subjects for Cross-Subject LinkLab
   const allNodes = subjects.flatMap((subject) =>
     subject.nodes.map((node) => ({
@@ -418,6 +432,42 @@ export default function BlankCanvasPage() {
       setError(err instanceof Error ? err.message : "Failed to reset progress");
     } finally {
       setResetting(false);
+    }
+  }
+
+  async function handleDeleteSubject() {
+    if (!user) {
+      setAuthMode("login");
+      setAuthError(null);
+      setShowAuthModal(true);
+      return;
+    }
+    if (!currentSubject || isProtectedSubject) return;
+
+    const confirmed = window.confirm(
+      `Permanently delete the custom graph "${currentSubject.title}" and all its nodes?`
+    );
+    if (!confirmed) return;
+
+    try {
+      setDeletingSubject(true);
+      setError(null);
+      const res = await fetch(`/api/subjects/${currentSubject.id}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to delete graph");
+
+      setLatestFeedback(null);
+      setExplanation("");
+      setShowHint(false);
+      setSelectedSubjectId("");
+      setSelectedNodeId("");
+      await fetchSubjects();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to delete graph");
+    } finally {
+      setDeletingSubject(false);
     }
   }
 
@@ -679,8 +729,8 @@ export default function BlankCanvasPage() {
               <BookOpen className="w-4 h-4" />
               {currentSubject?.title ?? "Subject Graph"}
             </div>
-            <div className="flex items-center gap-3">
-              <span className="text-xs text-slate-500 hidden sm:inline">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-slate-500 hidden sm:inline mr-1">
                 Click a node to open the drawer
               </span>
               {user && currentSubject && (
@@ -692,6 +742,17 @@ export default function BlankCanvasPage() {
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   {resetting ? "Resetting..." : "Reset"}
+                </button>
+              )}
+              {user && currentSubject && !isProtectedSubject && (
+                <button
+                  type="button"
+                  disabled={deletingSubject}
+                  onClick={handleDeleteSubject}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 hover:text-rose-700 px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50/60 hover:bg-rose-50 transition"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {deletingSubject ? "Deleting..." : "Delete Graph"}
                 </button>
               )}
             </div>
