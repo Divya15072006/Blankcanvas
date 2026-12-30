@@ -69,6 +69,18 @@ interface Subject {
   edges: ConceptEdge[];
 }
 
+interface SavedBridge {
+  id: string;
+  fromTitle: string;
+  fromSubject: string;
+  toTitle: string;
+  toSubject: string;
+  userBridge: string;
+  score: number;
+  feedback: string;
+  createdAt: string;
+}
+
 interface SpeechRecognitionInstance {
   continuous: boolean;
   interimResults: boolean;
@@ -136,7 +148,7 @@ export default function BlankCanvasPage() {
   const [isListening, setIsListening] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
 
-  // LinkLab tab state (Cross-Subject supported)
+  // LinkLab tab state (Cross-Subject supported + Saved History)
   const [fromNodeId, setFromNodeId] = useState<string>("");
   const [toNodeId, setToNodeId] = useState<string>("");
   const [userBridge, setUserBridge] = useState("");
@@ -148,6 +160,7 @@ export default function BlankCanvasPage() {
     fromTitle: string;
     toTitle: string;
   } | null>(null);
+  const [savedBridges, setSavedBridges] = useState<SavedBridge[]>([]);
 
   useEffect(() => {
     return () => {
@@ -191,7 +204,7 @@ export default function BlankCanvasPage() {
       if (finalTranscript) {
         setExplanation((prev) =>
           prev
-            ? `${prev.trimEnd()} ${finalTranscript.trimStart()}`
+            ? `${prev.trimEnd()}${finalTranscript.trimStart()}`
             : finalTranscript.trimStart()
         );
       }
@@ -209,6 +222,18 @@ export default function BlankCanvasPage() {
     recognitionRef.current = recognition;
     recognition.start();
     setIsListening(true);
+  }
+
+  async function fetchBridges() {
+    try {
+      const res = await fetch("/api/bridge");
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.bridges)) {
+        setSavedBridges(data.bridges);
+      }
+    } catch {
+      // Keep existing state silently
+    }
   }
 
   async function fetchSubjects(focusSubjectId?: string) {
@@ -257,6 +282,7 @@ export default function BlankCanvasPage() {
 
   useEffect(() => {
     fetchSubjects();
+    fetchBridges();
   }, []);
 
   async function handleGenerateGraph(e: React.FormEvent) {
@@ -343,6 +369,7 @@ export default function BlankCanvasPage() {
       setBridgeError(null);
 
       await fetchSubjects();
+      await fetchBridges();
     } catch (err: unknown) {
       setAuthError(
         err instanceof Error ? err.message : "Authentication failed"
@@ -358,6 +385,7 @@ export default function BlankCanvasPage() {
       setUser(null);
       setLatestFeedback(null);
       setBridgeFeedback(null);
+      setSavedBridges([]);
       setExplanation("");
       setUserBridge("");
       setShowHint(false);
@@ -398,6 +426,18 @@ export default function BlankCanvasPage() {
     currentSubject?.nodes
       .filter((n) => n.status === "MASTERED")
       .reduce((sum, n) => sum + n.xpReward, 0) ?? 0;
+
+  const overallMastered = allNodes.filter(
+    (n) => n.status === "MASTERED"
+  ).length;
+  const overallTotalNodes = allNodes.length;
+  const overallXP = allNodes
+    .filter((n) => n.status === "MASTERED")
+    .reduce((sum, n) => sum + n.xpReward, 0);
+  const overallPercent =
+    overallTotalNodes > 0
+      ? Math.round((overallMastered / overallTotalNodes) * 100)
+      : 0;
 
   async function handleResetProgress() {
     if (!user) {
@@ -452,276 +492,52 @@ export default function BlankCanvasPage() {
     try {
       setDeletingSubject(true);
       setError(null);
-      const res = await fetch(`/api/subjects/${currentSubject.id}`, {
-        method: "DELETE",
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to delete graph");
-
-      setLatestFeedback(null);
-      setExplanation("");
-      setShowHint(false);
-      setSelectedSubjectId("");
-      setSelectedNodeId("");
-      await fetchSubjects();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to delete graph");
-    } finally {
-      setDeletingSubject(false);
-    }
-  }
-
-  async function handleGrade() {
-    if (!user) {
-      setAuthMode("login");
-      setAuthError(null);
-      setShowAuthModal(true);
-      return;
-    }
-
-    if (!currentNode || explanation.trim().length < 10) {
-      setError("Write at least a short sentence explaining the concept.");
-      return;
-    }
-
-    if (isListening) {
-      recognitionRef.current?.stop();
-      setIsListening(false);
-    }
-
-    try {
-      setError(null);
-      setGrading(true);
-      const res = await fetch("/api/grade", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          nodeId: currentNode.id,
-          explanation: explanation.trim(),
-        }),
-      });
-      const data = await res.json();
-      if (res.status === 401) {
-        setAuthMode("login");
-        setShowAuthModal(true);
-        return;
-      }
-      if (!res.ok) throw new Error(data.error || "Grading failed");
-
-      setLatestFeedback({
-        ...data.result,
-        unlockedCount: data.unlockedNodeIds?.length ?? 0,
-      });
-
-      await fetchSubjects();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Grading failed");
-    } finally {
-      setGrading(false);
-    }
-  }
-
-  async function handleBridgeSubmit() {
-    if (!user) {
-      setAuthMode("login");
-      setAuthError(null);
-      setShowAuthModal(true);
-      return;
-    }
-
-    if (!fromNodeId || !toNodeId) {
-      setBridgeError("Select two concepts to connect.");
-      return;
-    }
-    if (fromNodeId === toNodeId) {
-      setBridgeError("Pick two different concepts to build a bridge.");
-      return;
-    }
-    if (userBridge.trim().length < 10) {
-      setBridgeError(
-        "Write at least a short sentence connecting the two concepts."
-      );
-      return;
-    }
-
-    const fromNode = allNodes.find((n) => n.id === fromNodeId);
-    const toNode = allNodes.find((n) => n.id === toNodeId);
-
-    try {
-      setBridgeError(null);
-      setBridging(true);
-      const res = await fetch("/api/bridge", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          fromNodeId,
-          toNodeId,
-          userBridge: userBridge.trim(),
-        }),
-      });
-      const data = await res.json();
-      if (res.status === 401) {
-        setAuthMode("login");
-        setShowAuthModal(true);
-        return;
-      }
-      if (!res.ok) throw new Error(data.error || "Failed to evaluate bridge");
-
-      setBridgeFeedback({
-        score: data.evalResult?.score ?? 0,
-        feedback: data.evalResult?.feedback ?? "Nice connection!",
-        fromTitle: fromNode?.title ?? "Concept A",
-        toTitle: toNode?.title ?? "Concept B",
-      });
-    } catch (err: unknown) {
-      setBridgeError(
-        err instanceof Error ? err.message : "Bridge evaluation failed"
-      );
-    } finally {
-      setBridging(false);
-    }
-  }
-
-  if (loading && subjects.length === 0) {
-    return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center text-[#0F294A]">
-        <div className="flex items-center gap-3 text-sm font-medium">
-          <RotateCcw className="w-4 h-4 animate-spin" />
-          Loading your BlankCanvas graph...
-        </div>
-      </div>
-    );
-  }
-
-  const NODE_W = 216;
-  const NODE_H = 76;
-
-  return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
-      {/* Top Navbar */}
-      <header className="bg-white border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-[#0F294A] text-white flex items-center justify-center font-bold text-sm">
-            BC
-          </div>
-          <div>
-            <h1 className="text-lg font-semibold text-[#0F294A] leading-tight">
-              BlankCanvas
-            </h1>
-            <p className="text-xs text-slate-500">
-              Explain it back in plain English to unlock the next concept
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          {subjects.length > 0 && (
-            <select
-              value={selectedSubjectId}
-              onChange={(e) => {
-                if (isListening) {
-                  recognitionRef.current?.stop();
-                  setIsListening(false);
-                }
-                const nextId = e.target.value;
-                setSelectedSubjectId(nextId);
-                const nextSubject = subjects.find((s) => s.id === nextId);
-                if (nextSubject?.nodes?.length) {
-                  setSelectedNodeId(nextSubject.nodes[0].id);
-                }
-                setLatestFeedback(null);
-                setExplanation("");
-                setShowHint(false);
-                setError(null);
-              }}
-              className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0F294A] focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
-            >
-              {subjects.map((subject) => (
-                <option key={subject.id} value={subject.id}>
-                  {subject.title}
-                </option>
-              ))}
-            </select>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              if (!user) {
-                setAuthMode("login");
-                setAuthError(null);
-                setShowAuthModal(true);
-                return;
-              }
-              setGenError(null);
-              setShowGenerateModal(true);
-            }}
-            className="inline-flex items-center gap-1 rounded-full border border-[#0F294A]/25 bg-sky-50 hover:bg-sky-100 px-3 py-1.5 text-xs font-semibold text-[#0F294A] transition"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            New Graph
-          </button>
-
-          <div className="bg-slate-100 border border-slate-200 rounded-full px-3.5 py-1.5 text-xs font-medium text-[#0F294A]">
-            Mastered: {masteredCount}/{totalNodes}
-          </div>
-          <div className="bg-emerald-50 border border-emerald-200 rounded-full px-3.5 py-1.5 text-xs font-semibold text-emerald-700">
-            {totalXP} XP
-          </div>
-
-          {user ? (
-            <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F294A] bg-sky-50 border border-sky-200 px-3 py-1.5 rounded-full">
-                <UserIcon className="w-3.5 h-3.5" />
-                {user.name}
-              </span>
-              <button
-                type="button"
-                onClick={handleLogout}
-                title="Sign out"
-                className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600 px-2.5 py-1.5 rounded-full border border-slate-200 hover:border-rose-200 hover:bg-rose-50 transition"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Sign out
-              </button>
+      const res = await fetch(`/api/subjects/${currentSubject.id}`, { method: "DELETE", }); const data = await res.json(); if (!res.ok) throw new Error(data.error || "Failed to delete graph");  setLatestFeedback(null); setExplanation(""); setShowHint(false); setSelectedSubjectId(""); setSelectedNodeId(""); await fetchSubjects(); } catch (err: unknown) { setError(err instanceof Error ? err.message : "Failed to delete graph"); } finally { setDeletingSubject(false); } }  async function handleGrade() { if (!user) { setAuthMode("login"); setAuthError(null); setShowAuthModal(true); return; }  if (!currentNode || explanation.trim().length < 10) { setError("Write at least a short sentence explaining the concept."); return; }  if (isListening) { recognitionRef.current?.stop(); setIsListening(false); }  try { setError(null); setGrading(true); const res = await fetch("/api/grade", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nodeId: currentNode.id, explanation: explanation.trim(), }), }); const data = await res.json(); if (res.status === 401) { setAuthMode("login"); setShowAuthModal(true); return; } if (!res.ok) throw new Error(data.error || "Grading failed");  setLatestFeedback({ ...data.result, unlockedCount: data.unlockedNodeIds?.length ?? 0, });  await fetchSubjects(); } catch (err: unknown) { setError(err instanceof Error ? err.message : "Grading failed"); } finally { setGrading(false); } }  async function handleBridgeSubmit() { if (!user) { setAuthMode("login"); setAuthError(null); setShowAuthModal(true); return; }  if (!fromNodeId || !toNodeId) { setBridgeError("Select two concepts to connect."); return; } if (fromNodeId === toNodeId) { setBridgeError("Pick two different concepts to build a bridge."); return; } if (userBridge.trim().length < 10) { setBridgeError( "Write at least a short sentence connecting the two concepts." ); return; }  const fromNode = allNodes.find((n) => n.id === fromNodeId); const toNode = allNodes.find((n) => n.id === toNodeId);  try { setBridgeError(null); setBridging(true); const res = await fetch("/api/bridge", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fromNodeId, toNodeId, userBridge: userBridge.trim(), }), }); const data = await res.json(); if (res.status === 401) { setAuthMode("login"); setShowAuthModal(true); return; } if (!res.ok) throw new Error(data.error || "Failed to evaluate bridge");  setBridgeFeedback({ score: data.evalResult?.score ?? 0, feedback: data.evalResult?.feedback ?? "Nice connection!", fromTitle: fromNode?.title ?? "Concept A", toTitle: toNode?.title ?? "Concept B", }); setUserBridge(""); await fetchBridges(); } catch (err: unknown) { setBridgeError( err instanceof Error ? err.message : "Bridge evaluation failed" ); } finally { setBridging(false); } }  if (loading && subjects.length === 0) { return ( <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center text-[#0F294A]"> <div className="flex items-center gap-3 text-sm font-medium"> <RotateCcw className="w-4 h-4 animate-spin" /> Loading your BlankCanvas graph... </div> </div> ); }  const NODE_W = 216; const NODE_H = 76;  return ( <div className="min-h-screen bg-[#F8FAFC] text-slate-900"> {/* Top Navbar */} <header className="bg-white border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4"> <div className="flex items-center gap-3"> <div className="w-9 h-9 rounded-lg bg-[#0F294A] text-white flex items-center justify-center font-bold text-sm"> BC </div> <div> <h1 className="text-lg font-semibold text-[#0F294A] leading-tight"> BlankCanvas </h1> <p className="text-xs text-slate-500"> Explain it back in plain English to unlock the next concept </p> </div> </div>  <div className="flex flex-wrap items-center gap-3"> {subjects.length > 0 && ( <select value={selectedSubjectId} onChange={(e) => { if (isListening) { recognitionRef.current?.stop(); setIsListening(false); } const nextId = e.target.value; setSelectedSubjectId(nextId); const nextSubject = subjects.find((s) => s.id === nextId); if (nextSubject?.nodes?.length) { setSelectedNodeId(nextSubject.nodes[0].id); } setLatestFeedback(null); setExplanation(""); setShowHint(false); setError(null); }} className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0F294A] focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]" > {subjects.map((subject) => ( <option key={subject.id} value={subject.id}> {subject.title} </option> ))} </select> )}  <button type="button" onClick={() => { if (!user) { setAuthMode("login"); setAuthError(null); setShowAuthModal(true); return; } setGenError(null); setShowGenerateModal(true); }} className="inline-flex items-center gap-1 rounded-full border border-[#0F294A]/25 bg-sky-50 hover:bg-sky-100 px-3 py-1.5 text-xs font-semibold text-[#0F294A] transition" > <Plus className="w-3.5 h-3.5" /> New Graph </button>  <div className="bg-slate-100 border border-slate-200 rounded-full px-3.5 py-1.5 text-xs font-medium text-[#0F294A]"> Mastered: {masteredCount}/{totalNodes} </div> <div className="bg-emerald-50 border border-emerald-200 rounded-full px-3.5 py-1.5 text-xs font-semibold text-emerald-700"> {totalXP} XP </div>  {user ? ( <div className="flex items-center gap-2 pl-2 border-l border-slate-200"> <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F294A] bg-sky-50 border border-sky-200 px-3 py-1.5 rounded-full"> <UserIcon className="w-3.5 h-3.5" /> {user.name} </span> <button type="button" onClick={handleLogout} title="Sign out" className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600 px-2.5 py-1.5 rounded-full border border-slate-200 hover:border-rose-200 hover:bg-rose-50 transition" > <LogOut className="w-3.5 h-3.5" /> Sign out </button> </div> ) : ( <button type="button" onClick={() => { setAuthMode("login"); setAuthError(null); setShowAuthModal(true); }} className="bg-[#0F294A] hover:bg-[#173b69] text-white text-xs font-semibold px-4 py-1.5 rounded-full transition" > Sign In </button> )} </div> </header>  {/* Guest banner */} {!user && ( <div className="bg-sky-50 border-b border-sky-200 px-6 py-2.5 text-center text-xs text-[#0F294A]"> You are viewing the graph in preview mode.{" "} <button type="button" onClick={() => { setAuthMode("register"); setAuthError(null); setShowAuthModal(true); }} className="font-semibold underline hover:text-[#173b69]" > Create a free account </button>{" "} to save your own progress, XP, and LinkLab bridges. </div> )}  {/* Main Workspace */} <main className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6"> {/* Overall Mastery Dashboard Strip */} {subjects.length > 0 && ( <section className="lg:col-span-12 bg-white rounded-2xl border border-slate-200 shadow-sm px-5 py-4 flex flex-col gap-3"> <div className="flex flex-wrap items-center justify-between gap-3"> <div className="flex items-center gap-3"> <span className="text-xs font-semibold uppercase tracking-wide text-slate-500"> Overall Progress </span> <span className="text-xs font-bold text-[#0F294A]"> {overallMastered}/{overallTotalNodes} nodes mastered ( {overallPercent}\%) </span> </div> <span className="bg-emerald-50 border border-emerald-200 rounded-full px-3 py-1 text-xs font-semibold text-emerald-700"> Total: {overallXP} XP </span> </div>  {/* Progress bar */} <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden"> <div className="h-full bg-[#0F294A] transition-all duration-300" style={{ width: `${overallPercent}%` }}
+              />
             </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode("login");
-                setAuthError(null);
-                setShowAuthModal(true);
-              }}
-              className="bg-[#0F294A] hover:bg-[#173b69] text-white text-xs font-semibold px-4 py-1.5 rounded-full transition"
-            >
-              Sign In
-            </button>
-          )}
-        </div>
-      </header>
 
-      {/* Guest banner */}
-      {!user && (
-        <div className="bg-sky-50 border-b border-sky-200 px-6 py-2.5 text-center text-xs text-[#0F294A]">
-          You are viewing the graph in preview mode.{" "}
-          <button
-            type="button"
-            onClick={() => {
-              setAuthMode("register");
-              setAuthError(null);
-              setShowAuthModal(true);
-            }}
-            className="font-semibold underline hover:text-[#173b69]"
-          >
-            Create a free account
-          </button>{" "}
-          to save your own progress, XP, and LinkLab bridges.
-        </div>
-      )}
+            {/* Clickable subject pills  */}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {subjects.map((subject) => {
+                const subMastered = subject.nodes.filter(
+                  (n) => n.status === "MASTERED"
+                ).length;
+                const subTotal = subject.nodes.length;
+                const isActive = subject.id === selectedSubjectId;
 
-      {/* Main Workspace */}
-      <main className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+                return (
+                  <button
+                    key={subject.id}
+                    type="button"
+                    onClick={() => {
+                      if (isListening) {
+                        recognitionRef.current?.stop();
+                        setIsListening(false);
+                      }
+                      setSelectedSubjectId(subject.id);
+                      if (subject.nodes?.length) {
+                        setSelectedNodeId(subject.nodes[0].id);
+                      }
+                      setLatestFeedback(null);
+                      setExplanation("");
+                      setShowHint(false);
+                      setError(null);
+                    }}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold border transition ${ isActive ? "bg-[#0F294A] text-white border-[#0F294A]" : "bg-slate-50 text-[#0F294A] border-slate-200 hover:bg-slate-100" }`} > <span>{subject.title}</span> <span className={`text-[11px] px-1.5 py-0.5 rounded-full ${
+                        isActive
+                          ? "bg-white/20 text-white"
+                          : "bg-white text-slate-600 border border-slate-200"
+                      }`}
+                    >
+                      {subMastered}/{subTotal}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* Left: Interactive Prerequisite Graph */}
         <section className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
           <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
@@ -806,7 +622,7 @@ export default function BlankCanvasPage() {
                   return (
                     <g
                       key={node.id}
-                      transform={`translate(${node.x - NODE_W / 2}, ${node.y - NODE_H / 2})`}
+                      transform={`translate(${node.x - NODE_W / 2},${node.y - NODE_H / 2})`}
                       onClick={() => {
                         if (isListening) {
                           recognitionRef.current?.stop();
@@ -1033,74 +849,7 @@ export default function BlankCanvasPage() {
                     {/* Grading Feedback Card */}
                     {latestFeedback && (
                       <div
-                        className={`rounded-xl border p-4 space-y-3 ${
-                          latestFeedback.passed
-                            ? "bg-emerald-50 border-emerald-200"
-                            : "bg-amber-50 border-amber-200"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-semibold text-slate-900">
-                            {latestFeedback.passed
-                              ? "Passed! Node Mastered"
-                              : "Almost there — try again"}
-                          </span>
-                          <span className="text-sm font-bold text-[#0F294A]">
-                            {latestFeedback.score}/100
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-700 leading-relaxed">
-                          {latestFeedback.feedback}
-                        </p>
-
-                        {latestFeedback.unlockedCount > 0 && (
-                          <p className="text-xs font-semibold text-emerald-700">
-                            Unlocked {latestFeedback.unlockedCount} new node(s) on
-                            the graph!
-                          </p>
-                        )}
-
-                        {latestFeedback.missingTerms?.length > 0 && (
-                          <div>
-                            <p className="text-[11px] font-semibold text-slate-600 mb-1">
-                              Try mentioning:
-                            </p>
-                            <div className="flex flex-wrap gap-1.5">
-                              {latestFeedback.missingTerms.map((term) => (
-                                <span
-                                  key={term}
-                                  className="text-[11px] bg-white border border-slate-200 px-2 py-0.5 rounded-full text-slate-700"
-                                >
-                                  {term}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Attempt History */}
-                    {user && currentNode.attempts?.length > 0 && (
-                      <div className="pt-3 border-t border-slate-200 space-y-2.5">
-                        <div className="flex items-center justify-between">
-                          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 flex items-center gap-1.5">
-                            <History className="w-3.5 h-3.5" />
-                            Your Attempts ({currentNode.attempts.length})
-                          </h3>
-                          <span className="text-[11px] font-semibold text-[#0F294A]">
-                            Best: {currentNode.bestScore}/100
-                          </span>
-                        </div>
-                        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                          {currentNode.attempts.map((attempt) => (
-                            <div
-                              key={attempt.id}
-                              className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1"
-                            >
-                              <div className="flex items-center justify-between text-xs">
-                                <span
-                                  className={`font-semibold ${
+                        className={`rounded-xl border p-4 space-y-3 ${ latestFeedback.passed ? "bg-emerald-50 border-emerald-200" : "bg-amber-50 border-amber-200" }`} > <div className="flex items-center justify-between"> <span className="text-sm font-semibold text-slate-900"> {latestFeedback.passed ? "Passed! Node Mastered" : "Almost there — try again"} </span> <span className="text-sm font-bold text-[#0F294A]"> {latestFeedback.score}/100 </span> </div> <p className="text-xs text-slate-700 leading-relaxed"> {latestFeedback.feedback} </p>  {latestFeedback.unlockedCount > 0 && ( <p className="text-xs font-semibold text-emerald-700"> Unlocked {latestFeedback.unlockedCount} new node(s) on the graph! </p> )}  {latestFeedback.missingTerms?.length > 0 && ( <div> <p className="text-[11px] font-semibold text-slate-600 mb-1"> Try mentioning: </p> <div className="flex flex-wrap gap-1.5"> {latestFeedback.missingTerms.map((term) => ( <span key={term} className="text-[11px] bg-white border border-slate-200 px-2 py-0.5 rounded-full text-slate-700" > {term} </span> ))} </div> </div> )} </div> )}  {/* Attempt History */} {user && currentNode.attempts?.length > 0 && ( <div className="pt-3 border-t border-slate-200 space-y-2.5"> <div className="flex items-center justify-between"> <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 flex items-center gap-1.5"> <History className="w-3.5 h-3.5" /> Your Attempts ({currentNode.attempts.length}) </h3> <span className="text-[11px] font-semibold text-[#0F294A]"> Best: {currentNode.bestScore}/100 </span> </div> <div className="space-y-2 max-h-48 overflow-y-auto pr-1"> {currentNode.attempts.map((attempt) => ( <div key={attempt.id} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1" > <div className="flex items-center justify-between text-xs"> <span className={`font-semibold ${
                                     attempt.passed
                                       ? "text-emerald-700"
                                       : "text-amber-700"
@@ -1240,6 +989,50 @@ export default function BlankCanvasPage() {
                   <p className="text-xs text-slate-700 leading-relaxed">
                     {bridgeFeedback.feedback}
                   </p>
+                </div>
+              )}
+
+              {/* Saved LinkLab Bridge History */}
+              {user && savedBridges.length > 0 && (
+                <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5" />
+                    Your Saved Bridges ({savedBridges.length})
+                  </h3>
+                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                    {savedBridges.map((bridge) => (
+                      <div
+                        key={bridge.id}
+                        className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-[#0F294A] truncate">
+                            {bridge.fromTitle} → {bridge.toTitle}
+                          </span>
+                          <span
+                            className={`font-bold shrink-0 ${
+                              bridge.score >= 70
+                                ? "text-emerald-700"
+                                : "text-amber-700"
+                            }`}
+                          >
+                            {bridge.score}/100
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-700 line-clamp-2">
+                          {bridge.userBridge}
+                        </p>
+                        <div className="flex items-center justify-between text-[10px] text-slate-400">
+                          <span>
+                            {bridge.fromSubject} · {bridge.toSubject}
+                          </span>
+                          <span>
+                            {new Date(bridge.createdAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

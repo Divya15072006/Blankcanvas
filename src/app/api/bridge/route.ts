@@ -79,6 +79,57 @@ Return valid JSON with:
   return localBridgeFallback(fromTitle, toTitle, userBridge);
 }
 
+export async function GET() {
+  try {
+    const session = await getSession();
+    if (!session) {
+      return NextResponse.json({ bridges: [] });
+    }
+
+    const bridges = await prisma.bridgeChallenge.findMany({
+      where: { userId: session.userId },
+      orderBy: { createdAt: "desc" },
+      take: 20,
+      include: {
+        fromNode: {
+          select: {
+            id: true,
+            title: true,
+            subject: { select: { title: true } },
+          },
+        },
+        toNode: {
+          select: {
+            id: true,
+            title: true,
+            subject: { select: { title: true } },
+          },
+        },
+      },
+    });
+
+    const formatted = bridges.map((b) => ({
+      id: b.id,
+      fromTitle: b.fromNode.title,
+      fromSubject: b.fromNode.subject.title,
+      toTitle: b.toNode.title,
+      toSubject: b.toNode.subject.title,
+      userBridge: b.userBridge,
+      score: b.score,
+      feedback: b.feedback,
+      createdAt: b.createdAt,
+    }));
+
+    return NextResponse.json({ bridges: formatted });
+  } catch (error) {
+    console.error("GET /api/bridge error:", error);
+    return NextResponse.json(
+      { error: "Failed to load saved bridges" },
+      { status: 500 }
+    );
+  }
+}
+
 export async function POST(req: Request) {
   try {
     const session = await getSession();
