@@ -10,34 +10,65 @@ export async function GET() {
     const subjects = await prisma.subject.findMany({
       where: session
         ? {
-            OR: [{ ownerId: null }, { ownerId: session.userId }],
+            OR: [
+              { ownerId: null },
+              { ownerId: session.userId },
+            ],
           }
-        : {
-            ownerId: null,
-          },
+        : { ownerId: null },
       orderBy: { createdAt: "asc" },
       include: {
         nodes: {
           orderBy: { orderIndex: "asc" },
-          ...(session
-            ? {
-                include: {
-                  attempts: {
-                    where: { userId: session.userId },
-                    orderBy: { createdAt: "desc" },
-                    take: 10,
-                  },
-                  progress: {
-                    where: { userId: session.userId },
-                    take: 1,
-                  },
-                },
-              }
-            : {}),
         },
         edges: true,
       },
     });
+
+    let progressMap = new Map<string, { status: NodeStatus; bestScore: number }>();
+    let attemptsMap = new Map<
+      string,
+      {
+        id: string;
+        explanation: string;
+        score: number;
+        passed: boolean;
+        feedback: string;
+        matchedTerms: string[];
+        missingTerms: string[];
+        misconception: string | null;
+        createdAt: Date;
+      }[]
+    >();
+
+    if (session) {
+      const progressRows = await prisma.userNodeProgress.findMany({
+        where: { userId: session.userId },
+      });
+      progressRows.forEach((p) => {
+        progressMap.set(p.nodeId, { status: p.status, bestScore: p.bestScore });
+      });
+
+      const attemptRows = await prisma.explanationAttempt.findMany({
+        where: { userId: session.userId },
+        orderBy: { createdAt: "desc" },
+      });
+      attemptRows.forEach((a) => {
+        const list = attemptsMap.get(a.nodeId) ?? [];
+        list.push({
+          id: a.id,
+          explanation: a.explanation,
+          score: a.score,
+          passed: a.passed,
+          feedback: a.feedback,
+          matchedTerms: a.matchedTerms,
+          missingTerms: a.missingTerms,
+          misconception: a.misconception,
+          createdAt: a.createdAt,
+        });
+        attemptsMap.set(a.nodeId, list);
+      });
+    }
 
     const formattedSubjects = subjects.map((subject) => ({
       id: subject.id,
@@ -45,25 +76,12 @@ export async function GET() {
       title: subject.title,
       description: subject.description,
       ownerId: subject.ownerId,
+      isPublic: subject.isPublic,
       edges: subject.edges,
-      nodes: subject.nodes.map((node) => {
-        const nodeWithRelations = node as typeof node & {
-          progress?: { status: NodeStatus; bestScore: number }[];
-          attempts?: unknown[];
-        };
-
-        const userProgress =
-          session && Array.isArray(nodeWithRelations.progress)
-            ? nodeWithRelations.progress[0]
-            : undefined;
-
-        const status: NodeStatus = userProgress
-          ? userProgress.status
-          : node.orderIndex === 1
-          ? NodeStatus.UNLOCKED
-          : NodeStatus.LOCKED;
-
-        const bestScore = userProgress ? userProgress.bestScore : 0;
+      nodes: subject.nodes.map((node, index) => {
+        const userProgress = progressMap.get(node.id);
+        const defaultStatus =
+          index === 0 ? NodeStatus.UNLOCKED : NodeStatus.LOCKED;
 
         return {
           id: node.id,
@@ -74,22 +92,19 @@ export async function GET() {
           keyTerms: node.keyTerms,
           x: node.x,
           y: node.y,
-          status,
-          bestScore,
+          status: session ? userProgress?.status ?? defaultStatus : node.status,
+          bestScore: session ? userProgress?.bestScore ?? 0 : 0,
           xpReward: node.xpReward,
-          attempts:
-            session && Array.isArray(nodeWithRelations.attempts)
-              ? nodeWithRelations.attempts
-              : [],
+          attempts: session ? attemptsMap.get(node.id) ?? [] : [],
         };
       }),
     }));
 
     return NextResponse.json({
-      subjects: formattedSubjects,
       user: session
         ? { id: session.userId, name: session.name, email: session.email }
         : null,
+      subjects: formattedSubjects,
     });
   } catch (error) {
     console.error("GET /api/subjects error:", error);

@@ -35,7 +35,8 @@ model Subject {
   createdAt   DateTime      @default(now())
   nodes       ConceptNode[]
   edges       ConceptEdge[]
- 
+  isPublic    Boolean   @default(false)
+  
 }
 
 model ConceptNode {
