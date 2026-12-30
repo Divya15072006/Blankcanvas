@@ -8,14 +8,7 @@ export async function GET() {
     const session = await getSession();
 
     const subjects = await prisma.subject.findMany({
-      where: session
-        ? {
-            OR: [
-              { ownerId: null },
-              { ownerId: session.userId },
-            ],
-          }
-        : { ownerId: null },
+      where: session ? { ownerId: session.userId } : { ownerId: null },
       orderBy: { createdAt: "asc" },
       include: {
         nodes: {
@@ -25,8 +18,11 @@ export async function GET() {
       },
     });
 
-    let progressMap = new Map<string, { status: NodeStatus; bestScore: number }>();
-    let attemptsMap = new Map<
+    const progressMap = new Map<
+      string,
+      { status: NodeStatus; bestScore: number }
+    >();
+    const attemptsMap = new Map<
       string,
       {
         id: string;

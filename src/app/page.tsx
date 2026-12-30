@@ -34,6 +34,9 @@ import {
   ArrowRight,
   Puzzle,
   Target,
+  Eye,
+  EyeOff,
+  Upload,
 } from "lucide-react";
 
 interface User {
@@ -134,6 +137,25 @@ interface ClozePart {
   index?: number;
 }
 
+interface SyllabusFilePayload {
+  name: string;
+  mimeType: string;
+  data: string;
+}
+
+const GENERATE_STEPS = [
+  "Reading your syllabus...",
+  "Designing concept path...",
+  "Writing plain-English prompts...",
+  "Adding domain key terms...",
+];
+
+const GRADE_STEPS = [
+  "Reading your explanation...",
+  "Checking key terms...",
+  "Scoring with Gemini...",
+];
+
 function toDayKey(dateInput: string | Date): string {
   const d = new Date(dateInput);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
@@ -201,10 +223,11 @@ export default function BlankCanvasPage() {
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const [activeTab, setActiveTab] = useState<"explain" | "linklab">("explain");
 
-  // SVG ref for Export Graph as SVG (#3)
+  // SVG ref for Export Graph as SVG
   const graphSvgRef = useRef<SVGSVGElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Needs Work filter state (#2)
+  // Needs Work filter state
   const [showNeedsWork, setShowNeedsWork] = useState(false);
 
   // Auth modal state
@@ -213,6 +236,7 @@ export default function BlankCanvasPage() {
   const [authName, setAuthName] = useState("");
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -220,8 +244,10 @@ export default function BlankCanvasPage() {
   const [showGenerateModal, setShowGenerateModal] = useState(false);
   const [genTitle, setGenTitle] = useState("");
   const [genSyllabus, setGenSyllabus] = useState("");
+  const [genFiles, setGenFiles] = useState<SyllabusFilePayload[]>([]);
   const [genNodeCount, setGenNodeCount] = useState<4 | 6 | 8>(4);
   const [generating, setGenerating] = useState(false);
+  const [genStepIndex, setGenStepIndex] = useState(0);
   const [genError, setGenError] = useState<string | null>(null);
 
   // Add Node modal state
@@ -237,7 +263,7 @@ export default function BlankCanvasPage() {
   // Cheat Sheet modal state
   const [showCheatSheetModal, setShowCheatSheetModal] = useState(false);
 
-  // Cloze Quiz modal state (#1)
+  // Cloze Quiz modal state
   const [showClozeModal, setShowClozeModal] = useState(false);
   const [clozeNodeId, setClozeNodeId] = useState<string>("");
   const [clozeInputs, setClozeInputs] = useState<Record<number, string>>({});
@@ -272,6 +298,7 @@ export default function BlankCanvasPage() {
   const [showHint, setShowHint] = useState(false);
   const [loading, setLoading] = useState(true);
   const [grading, setGrading] = useState(false);
+  const [gradeStepIndex, setGradeStepIndex] = useState(0);
   const [resetting, setResetting] = useState(false);
   const [deletingSubject, setDeletingSubject] = useState(false);
   const [sharingSubject, setSharingSubject] = useState(false);
@@ -323,6 +350,30 @@ export default function BlankCanvasPage() {
       recognitionRef.current?.stop();
     };
   }, []);
+
+  // Rotate staged status messages while generating a graph
+  useEffect(() => {
+    if (!generating) {
+      setGenStepIndex(0);
+      return;
+    }
+    const interval = setInterval(() => {
+      setGenStepIndex((prev) => (prev + 1) % GENERATE_STEPS.length);
+    }, 3500);
+    return () => clearInterval(interval);
+  }, [generating]);
+
+  // Rotate staged status messages while grading an explanation
+  useEffect(() => {
+    if (!grading) {
+      setGradeStepIndex(0);
+      return;
+    }
+    const interval = setInterval(() => {
+      setGradeStepIndex((prev) => (prev + 1) % GRADE_STEPS.length);
+    }, 3000);
+    return () => clearInterval(interval);
+  }, [grading]);
 
   useEffect(() => {
     if (!user) {
@@ -411,6 +462,109 @@ export default function BlankCanvasPage() {
     setIsListening(true);
   }
 
+  async function handleSyllabusFileChange(
+    e: React.ChangeEvent<HTMLInputElement>
+  ) {
+    const selectedFiles = Array.from(e.target.files ?? []);
+    if (selectedFiles.length === 0) return;
+    setGenError(null);
+
+    const maxBytes = 10 * 1024 * 1024; // 10 MB per file
+    const maxFiles = 5;
+
+    const newAttachments: SyllabusFilePayload[] = [];
+    let appendedText = "";
+
+    try {
+      for (const file of selectedFiles) {
+        if (file.size > maxBytes) {
+          setGenError(`"${file.name}" is larger than 10 MB.`);
+          continue;
+        }
+
+        const lowerName = file.name.toLowerCase();
+        const isPdf =
+          file.type === "application/pdf" || lowerName.endsWith(".pdf");
+        const isImage =
+          file.type.startsWith("image/") ||
+          lowerName.endsWith(".png") ||
+          lowerName.endsWith(".jpg") ||
+          lowerName.endsWith(".jpeg") ||
+          lowerName.endsWith(".webp");
+        const isText =
+          file.type.startsWith("text/") ||
+          lowerName.endsWith(".txt") ||
+          lowerName.endsWith(".md");
+
+        if (!isPdf && !isImage && !isText) {
+          setGenError(
+            `"${file.name}" is unsupported. Use .pdf, images (.png, .jpg, .webp), .txt, or .md.`
+          );
+          continue;
+        }
+
+        if (isText) {
+          const text = await file.text();
+          appendedText += (appendedText ? "\n\n" : "") + text;
+        } else {
+          const buffer = await file.arrayBuffer();
+          const bytes = new Uint8Array(buffer);
+          let binary = "";
+          const chunkSize = 8192;
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+          }
+          const base64 = btoa(binary);
+          const mimeType = isPdf
+            ? "application/pdf"
+            : file.type ||
+              (lowerName.endsWith(".png")
+                ? "image/png"
+                : lowerName.endsWith(".webp")
+                ? "image/webp"
+                : "image/jpeg");
+
+          newAttachments.push({
+            name: file.name,
+            mimeType,
+            data: base64,
+          });
+        }
+      }
+
+      if (appendedText) {
+        setGenSyllabus((prev) =>
+          (prev ? `${prev}\n\n${appendedText}` : appendedText).slice(0, 6000)
+        );
+      }
+
+      if (newAttachments.length > 0) {
+        setGenFiles((prev) => {
+          const combined = [...prev];
+          for (const item of newAttachments) {
+            if (
+              combined.length < maxFiles &&
+              !combined.some(
+                (existing) =>
+                  existing.name === item.name && existing.data === item.data
+              )
+            ) {
+              combined.push(item);
+            }
+          }
+          if (prev.length + newAttachments.length > maxFiles) {
+            setGenError(`You can attach up to ${maxFiles} files at once.`);
+          }
+          return combined;
+        });
+      }
+    } catch {
+      setGenError("Could not read one or more selected files.");
+    } finally {
+      e.target.value = "";
+    }
+  }
+
   async function fetchBridges() {
     try {
       const res = await fetch("/api/bridge");
@@ -477,15 +631,6 @@ export default function BlankCanvasPage() {
     (n) => n.id === selectedNodeId
   );
 
-  const isProtectedSubject = currentSubject
-    ? ["dbms", "operating systems"].includes(
-        currentSubject.title.toLowerCase()
-      ) ||
-      ["dbms", "operating-systems", "os"].includes(
-        currentSubject.slug.toLowerCase()
-      )
-    : true;
-
   const isOwnerOfCurrent = Boolean(
     user && currentSubject && currentSubject.ownerId === user.id
   );
@@ -499,14 +644,14 @@ export default function BlankCanvasPage() {
     }))
   );
 
-  // #2 Needs Work / Review nodes (unlocked not yet passed, or mastered < 90)
+  // Needs Work / Review nodes (unlocked not yet passed, or mastered < 90)
   const needsWorkNodes = allNodes.filter(
     (n) =>
       n.status === "UNLOCKED" ||
       (n.status === "MASTERED" && n.bestScore < 90)
   );
 
-  // #4 Next unmastered (unlocked) node in current subject
+  // Next unmastered (unlocked) node in current subject
   const nextUnmasteredNode =
     currentSubject?.nodes.find(
       (n) => n.status === "UNLOCKED" && n.id !== selectedNodeId
@@ -526,7 +671,7 @@ export default function BlankCanvasPage() {
     setError(null);
   }
 
-  // #3 Export current graph as SVG file
+  // Export current graph as SVG file
   function handleExportGraphSvg() {
     if (!graphSvgRef.current || !currentSubject) return;
     const serializer = new XMLSerializer();
@@ -548,7 +693,7 @@ export default function BlankCanvasPage() {
     URL.revokeObjectURL(url);
   }
 
-  // #1 Cloze Quiz helpers
+  // Cloze Quiz helpers
   const clozeEligibleNodes =
     currentSubject?.nodes.filter((n) => {
       const bestAttempt = n.attempts?.length
@@ -736,6 +881,7 @@ export default function BlankCanvasPage() {
       setShowVivaModal(false);
       setAuthMode("login");
       setAuthError(null);
+      setShowPassword(false);
       setShowAuthModal(true);
       return;
     }
@@ -761,6 +907,7 @@ export default function BlankCanvasPage() {
       if (res.status === 401) {
         setShowVivaModal(false);
         setAuthMode("login");
+        setShowPassword(false);
         setShowAuthModal(true);
         return;
       }
@@ -793,6 +940,7 @@ export default function BlankCanvasPage() {
     if (!user) {
       setShowGenerateModal(false);
       setAuthMode("login");
+      setShowPassword(false);
       setShowAuthModal(true);
       return;
     }
@@ -807,6 +955,7 @@ export default function BlankCanvasPage() {
         body: JSON.stringify({
           title: genTitle.trim(),
           syllabus: genSyllabus.trim() || undefined,
+          syllabusFiles: genFiles.length > 0 ? genFiles : undefined,
           nodeCount: genNodeCount,
         }),
       });
@@ -814,6 +963,7 @@ export default function BlankCanvasPage() {
       if (res.status === 401) {
         setShowGenerateModal(false);
         setAuthMode("login");
+        setShowPassword(false);
         setShowAuthModal(true);
         return;
       }
@@ -821,6 +971,7 @@ export default function BlankCanvasPage() {
 
       setGenTitle("");
       setGenSyllabus("");
+      setGenFiles([]);
       setGenNodeCount(4);
       setShowGenerateModal(false);
       setLatestFeedback(null);
@@ -909,6 +1060,7 @@ export default function BlankCanvasPage() {
       setAuthName("");
       setAuthEmail("");
       setAuthPassword("");
+      setShowPassword(false);
       setLatestFeedback(null);
       setBridgeFeedback(null);
       setError(null);
@@ -946,10 +1098,6 @@ export default function BlankCanvasPage() {
   const masteredCount =
     currentSubject?.nodes.filter((n) => n.status === "MASTERED").length ?? 0;
   const totalNodes = currentSubject?.nodes.length ?? 0;
-  const totalXP =
-    currentSubject?.nodes
-      .filter((n) => n.status === "MASTERED")
-      .reduce((sum, n) => sum + n.xpReward, 0) ?? 0;
 
   const overallMastered = allNodes.filter(
     (n) => n.status === "MASTERED"
@@ -998,6 +1146,7 @@ export default function BlankCanvasPage() {
     if (!user) {
       setAuthMode("login");
       setAuthError(null);
+      setShowPassword(false);
       setShowAuthModal(true);
       return;
     }
@@ -1025,6 +1174,7 @@ export default function BlankCanvasPage() {
     if (!user) {
       setAuthMode("login");
       setAuthError(null);
+      setShowPassword(false);
       setShowAuthModal(true);
       return;
     }
@@ -1061,20 +1211,26 @@ export default function BlankCanvasPage() {
     if (!user) {
       setAuthMode("login");
       setAuthError(null);
+      setShowPassword(false);
       setShowAuthModal(true);
       return;
     }
-    if (!currentSubject || isProtectedSubject) return;
+    if (!currentSubject || !isOwnerOfCurrent) return;
 
     const confirmed = window.confirm(
-      `Permanently delete the custom graph "${currentSubject.title}" and all its nodes?`
+      `Permanently delete "${currentSubject.title}" and all its nodes?`
     );
     if (!confirmed) return;
 
     try {
       setDeletingSubject(true);
       setError(null);
-      const res = await fetch(`/api/subjects/${currentSubject.id}`, {
+
+      // Pick the next remaining subject immediately to avoid any empty-state flash
+      const deletedId = currentSubject.id;
+      const fallbackNext = subjects.find((s) => s.id !== deletedId);
+
+      const res = await fetch(`/api/subjects/${deletedId}`, {
         method: "DELETE",
       });
       const data = await res.json();
@@ -1083,9 +1239,16 @@ export default function BlankCanvasPage() {
       setLatestFeedback(null);
       setExplanation("");
       setShowHint(false);
-      setSelectedSubjectId("");
-      setSelectedNodeId("");
-      await fetchSubjects();
+
+      if (fallbackNext) {
+        setSelectedSubjectId(fallbackNext.id);
+        setSelectedNodeId(fallbackNext.nodes[0]?.id ?? "");
+      } else {
+        setSelectedSubjectId("");
+        setSelectedNodeId("");
+      }
+
+      await fetchSubjects(fallbackNext?.id);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to delete graph");
     } finally {
@@ -1097,6 +1260,7 @@ export default function BlankCanvasPage() {
     if (!user) {
       setAuthMode("login");
       setAuthError(null);
+      setShowPassword(false);
       setShowAuthModal(true);
       return;
     }
@@ -1125,6 +1289,7 @@ export default function BlankCanvasPage() {
       const data = await res.json();
       if (res.status === 401) {
         setAuthMode("login");
+        setShowPassword(false);
         setShowAuthModal(true);
         return;
       }
@@ -1147,6 +1312,7 @@ export default function BlankCanvasPage() {
     if (!user) {
       setAuthMode("login");
       setAuthError(null);
+      setShowPassword(false);
       setShowAuthModal(true);
       return;
     }
@@ -1184,6 +1350,7 @@ export default function BlankCanvasPage() {
       const data = await res.json();
       if (res.status === 401) {
         setAuthMode("login");
+        setShowPassword(false);
         setShowAuthModal(true);
         return;
       }
@@ -1235,36 +1402,7 @@ export default function BlankCanvasPage() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          {subjects.length > 0 && (
-            <select
-              value={selectedSubjectId}
-              onChange={(e) => {
-                if (isListening) {
-                  recognitionRef.current?.stop();
-                  setIsListening(false);
-                }
-                const nextId = e.target.value;
-                setSelectedSubjectId(nextId);
-                const nextSubject = subjects.find((s) => s.id === nextId);
-                if (nextSubject?.nodes?.length) {
-                  setSelectedNodeId(nextSubject.nodes[0].id);
-                }
-                setLatestFeedback(null);
-                setExplanation("");
-                setShowHint(false);
-                setError(null);
-              }}
-              className="rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0F294A] focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
-            >
-              {subjects.map((subject) => (
-                <option key={subject.id} value={subject.id}>
-                  {subject.title}
-                </option>
-              ))}
-            </select>
-          )}
-
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             onClick={openQuickViva}
@@ -1280,10 +1418,12 @@ export default function BlankCanvasPage() {
               if (!user) {
                 setAuthMode("login");
                 setAuthError(null);
+                setShowPassword(false);
                 setShowAuthModal(true);
                 return;
               }
               setGenError(null);
+              setGenFiles([]);
               setShowGenerateModal(true);
             }}
             className="inline-flex items-center gap-1 rounded-full border border-[#0F294A]/25 bg-sky-50 hover:bg-sky-100 px-3 py-1.5 text-xs font-semibold text-[#0F294A] transition"
@@ -1291,13 +1431,6 @@ export default function BlankCanvasPage() {
             <Plus className="w-3.5 h-3.5" />
             New Graph
           </button>
-
-          <div className="bg-slate-100 border border-slate-200 rounded-full px-3.5 py-1.5 text-xs font-medium text-[#0F294A]">
-            Mastered: {masteredCount}/{totalNodes}
-          </div>
-          <div className="bg-emerald-50 border border-emerald-200 rounded-full px-3.5 py-1.5 text-xs font-semibold text-emerald-700">
-            {totalXP} XP
-          </div>
 
           {user ? (
             <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
@@ -1321,6 +1454,7 @@ export default function BlankCanvasPage() {
               onClick={() => {
                 setAuthMode("login");
                 setAuthError(null);
+                setShowPassword(false);
                 setShowAuthModal(true);
               }}
               className="bg-[#0F294A] hover:bg-[#173b69] text-white text-xs font-semibold px-4 py-1.5 rounded-full transition"
@@ -1340,6 +1474,7 @@ export default function BlankCanvasPage() {
             onClick={() => {
               setAuthMode("register");
               setAuthError(null);
+              setShowPassword(false);
               setShowAuthModal(true);
             }}
             className="font-semibold underline hover:text-[#173b69]"
@@ -1381,7 +1516,7 @@ export default function BlankCanvasPage() {
 
       {/* Main Workspace */}
       <main className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 print:hidden">
-        {/* Overall Mastery Dashboard Strip + #2 Needs Work Filter */}
+        {/* Overall Mastery Dashboard Strip + Needs Work Filter */}
         {subjects.length > 0 && (
           <section className="lg:col-span-12 bg-white rounded-2xl border border-slate-200 shadow-sm px-5 py-4 flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1390,7 +1525,7 @@ export default function BlankCanvasPage() {
                   Overall Progress
                 </span>
                 <span className="text-xs font-bold text-[#0F294A]">
-                  {overallMastered}/{overallTotalNodes} nodes mastered (
+                  {overallMastered}/{overallTotalNodes} mastered (
                   {overallPercent}%)
                 </span>
               </div>
@@ -1419,7 +1554,7 @@ export default function BlankCanvasPage() {
                   </>
                 )}
                 <span className="bg-emerald-50 border border-emerald-200 rounded-full px-3 py-1 text-xs font-semibold text-emerald-700">
-                  Total: {overallXP} XP
+                  {overallXP} XP
                 </span>
               </div>
             </div>
@@ -1479,7 +1614,7 @@ export default function BlankCanvasPage() {
               })}
             </div>
 
-            {/* #2 Needs Work Expanded List */}
+            {/* Needs Work Expanded List */}
             {showNeedsWork && (
               <div className="pt-2 mt-1 border-t border-slate-100 flex flex-wrap items-center gap-2">
                 {needsWorkNodes.length === 0 ? (
@@ -1511,27 +1646,30 @@ export default function BlankCanvasPage() {
 
         {/* Left: Vertical Interactive Prerequisite Graph */}
         <section className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
-          <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#0F294A]">
+          {/* Single-row graph toolbar */}
+          <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/70">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#0F294A] shrink-0">
               <BookOpen className="w-4 h-4" />
-              {currentSubject?.title ?? "Subject Graph"}
+              <span className="truncate max-w-[160px]">
+                {currentSubject?.title ?? "Subject Graph"}
+              </span>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5 flex-nowrap overflow-x-auto pb-0.5">
               {currentSubject && clozeEligibleNodes.length > 0 && (
                 <button
                   type="button"
                   onClick={() => openClozeQuiz(selectedNodeId)}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
                 >
                   <Puzzle className="w-3.5 h-3.5" />
-                  Cloze Quiz
+                  Cloze
                 </button>
               )}
               {currentSubject && currentSubject.nodes.length > 0 && (
                 <button
                   type="button"
                   onClick={openFlashcards}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
                 >
                   <Layers className="w-3.5 h-3.5" />
                   Flashcards
@@ -1541,10 +1679,10 @@ export default function BlankCanvasPage() {
                 <button
                   type="button"
                   onClick={() => setShowCheatSheetModal(true)}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  Cheat Sheet
+                  Sheet
                 </button>
               )}
               {currentSubject && currentSubject.nodes.length > 0 && (
@@ -1552,7 +1690,7 @@ export default function BlankCanvasPage() {
                   type="button"
                   onClick={handleExportGraphSvg}
                   title="Download graph as SVG"
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
                 >
                   <Download className="w-3.5 h-3.5" />
                   SVG
@@ -1565,10 +1703,10 @@ export default function BlankCanvasPage() {
                     setAddNodeError(null);
                     setShowAddNodeModal(true);
                   }}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-sky-50 hover:bg-sky-100 px-2.5 py-1 rounded-lg border border-sky-200 transition"
+                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-sky-50 hover:bg-sky-100 px-2.5 py-1 rounded-lg border border-sky-200 transition"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Add Node
+                  Add
                 </button>
               )}
               {isOwnerOfCurrent && (
@@ -1576,21 +1714,17 @@ export default function BlankCanvasPage() {
                   type="button"
                   disabled={sharingSubject}
                   onClick={handleToggleShareAndCopy}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-200 transition"
+                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-200 transition"
                 >
                   {copiedShareLink ? (
                     <>
                       <Check className="w-3.5 h-3.5" />
-                      Link Copied!
+                      Copied
                     </>
                   ) : (
                     <>
                       <Share2 className="w-3.5 h-3.5" />
-                      {sharingSubject
-                        ? "Sharing..."
-                        : currentSubject?.isPublic
-                        ? "Copy Share Link"
-                        : "Share"}
+                      {sharingSubject ? "..." : "Share"}
                     </>
                   )}
                 </button>
@@ -1600,21 +1734,23 @@ export default function BlankCanvasPage() {
                   type="button"
                   disabled={resetting}
                   onClick={handleResetProgress}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600 px-2.5 py-1 rounded-lg border border-slate-200 hover:border-rose-200 hover:bg-rose-50 transition"
+                  title="Reset progress"
+                  className="shrink-0 inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600 px-2.5 py-1 rounded-lg border border-slate-200 hover:border-rose-200 hover:bg-rose-50 transition"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  {resetting ? "Resetting..." : "Reset"}
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  {resetting ? "..." : "Reset"}
                 </button>
               )}
-              {user && currentSubject && !isProtectedSubject && (
+              {isOwnerOfCurrent && currentSubject && (
                 <button
                   type="button"
                   disabled={deletingSubject}
                   onClick={handleDeleteSubject}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-rose-600 hover:text-rose-700 px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50/60 hover:bg-rose-50 transition"
+                  title="Delete graph"
+                  className="shrink-0 inline-flex items-center gap-1 text-xs font-medium text-rose-600 hover:text-rose-700 px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50/60 hover:bg-rose-50 transition"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  {deletingSubject ? "Deleting..." : "Delete Graph"}
+                  {deletingSubject ? "..." : "Delete"}
                 </button>
               )}
             </div>
@@ -1623,19 +1759,19 @@ export default function BlankCanvasPage() {
           <div className="relative p-4 flex-1 min-h-[540px] flex items-center justify-center overflow-x-auto bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:20px_20px]">
             {currentSubject ? (() => {
               const count = currentSubject.nodes.length;
-              const vW = 200;
+              const vW = 224;
               const vH = 74;
 
               const coords: Record<string, { x: number; y: number }> = {};
-              const viewW = 620;
+              const viewW = 640;
               let viewH = 560;
 
               if (count === 4) {
                 const preset = [
-                  { x: 310, y: 80 },
-                  { x: 175, y: 260 },
-                  { x: 445, y: 260 },
-                  { x: 310, y: 440 },
+                  { x: 320, y: 80 },
+                  { x: 170, y: 260 },
+                  { x: 470, y: 260 },
+                  { x: 320, y: 440 },
                 ];
                 currentSubject.nodes.forEach((n, i) => {
                   coords[n.id] = preset[i];
@@ -1643,12 +1779,12 @@ export default function BlankCanvasPage() {
                 viewH = 540;
               } else if (count === 6) {
                 const preset = [
-                  { x: 310, y: 75 },
-                  { x: 175, y: 225 },
-                  { x: 445, y: 225 },
-                  { x: 175, y: 385 },
-                  { x: 445, y: 385 },
-                  { x: 310, y: 535 },
+                  { x: 320, y: 75 },
+                  { x: 170, y: 225 },
+                  { x: 470, y: 225 },
+                  { x: 170, y: 385 },
+                  { x: 470, y: 385 },
+                  { x: 320, y: 535 },
                 ];
                 currentSubject.nodes.forEach((n, i) => {
                   coords[n.id] = preset[i];
@@ -1656,14 +1792,14 @@ export default function BlankCanvasPage() {
                 viewH = 620;
               } else if (count === 8) {
                 const preset = [
-                  { x: 310, y: 70 },
-                  { x: 175, y: 205 },
-                  { x: 445, y: 205 },
+                  { x: 320, y: 70 },
+                  { x: 170, y: 205 },
+                  { x: 470, y: 205 },
                   { x: 120, y: 350 },
-                  { x: 310, y: 350 },
-                  { x: 500, y: 350 },
+                  { x: 320, y: 350 },
+                  { x: 520, y: 350 },
                   { x: 200, y: 495 },
-                  { x: 420, y: 495 },
+                  { x: 440, y: 495 },
                 ];
                 currentSubject.nodes.forEach((n, i) => {
                   coords[n.id] = preset[i];
@@ -1674,7 +1810,7 @@ export default function BlankCanvasPage() {
                   const row = Math.floor(i / 2);
                   const isSingleLast = i === count - 1 && count % 2 === 1;
                   coords[n.id] = {
-                    x: isSingleLast ? 310 : i % 2 === 0 ? 175 : 445,
+                    x: isSingleLast ? 320 : i % 2 === 0 ? 170 : 470,
                     y: 80 + row * 150,
                   };
                 });
@@ -1685,7 +1821,7 @@ export default function BlankCanvasPage() {
                 <svg
                   ref={graphSvgRef}
                   viewBox={`0 0 ${viewW} ${viewH}`}
-                  className="w-full max-w-[620px] h-full mx-auto"
+                  className="w-full max-w-[640px] h-full mx-auto"
                 >
                   <defs>
                     <marker
@@ -1799,8 +1935,8 @@ export default function BlankCanvasPage() {
                           className="text-[12px] font-semibold"
                           fill="#0F172A"
                         >
-                          {node.title.length > 22
-                            ? node.title.slice(0, 22) + "…"
+                          {node.title.length > 28
+                            ? node.title.slice(0, 28) + "…"
                             : node.title}
                         </text>
                         <text
@@ -1816,9 +1952,35 @@ export default function BlankCanvasPage() {
                   })}
                 </svg>
               );
-            })() : (
-              <div className="h-full flex items-center justify-center text-sm text-slate-500">
-                No subjects found. Run <code>npx tsx prisma/seed.ts</code> first.
+            })() : deletingSubject ? (
+              <div className="h-full flex items-center gap-2 text-sm text-slate-500">
+                <RotateCcw className="w-4 h-4 animate-spin" />
+                Updating graphs...
+              </div>
+            ) : (
+              <div className="h-full flex flex-col items-center justify-center gap-3 text-center px-6">
+                <p className="text-sm font-medium text-slate-600">
+                  No study graphs yet.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!user) {
+                      setAuthMode("login");
+                      setAuthError(null);
+                      setShowPassword(false);
+                      setShowAuthModal(true);
+                      return;
+                    }
+                    setGenError(null);
+                    setGenFiles([]);
+                    setShowGenerateModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 bg-[#0F294A] hover:bg-[#173b69] text-white text-xs font-semibold px-4 py-2 rounded-full transition"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Create Your First Graph
+                </button>
               </div>
             )}
           </div>
@@ -1996,7 +2158,7 @@ export default function BlankCanvasPage() {
                       {grading ? (
                         <>
                           <RotateCcw className="w-4 h-4 animate-spin" />
-                          Grading with Gemini...
+                          {GRADE_STEPS[gradeStepIndex]}
                         </>
                       ) : (
                         <>
@@ -2012,7 +2174,7 @@ export default function BlankCanvasPage() {
                       )}
                     </button>
 
-                    {/* #4 Next Unmastered Node Shortcut */}
+                    {/* Next Unmastered Node Shortcut */}
                     {currentSubject && nextUnmasteredNode && (
                       <button
                         type="button"
@@ -2316,7 +2478,7 @@ export default function BlankCanvasPage() {
         </section>
       </main>
 
-      {/* #1 Fill-in-the-Blank Cloze Quiz Modal */}
+      {/* Fill-in-the-Blank Cloze Quiz Modal */}
       {showClozeModal && currentSubject && activeClozeNode && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4 print:hidden">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-xl p-6 relative space-y-4">
@@ -2592,12 +2754,12 @@ export default function BlankCanvasPage() {
                           className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${
                             currentFlashcard.status === "MASTERED"
                               ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                              : currentFlashcard.status === "UNLOCKED"
-                              ? "bg-sky-50 text-[#0F294A] border-sky-200"
-                              : "bg-slate-100 text-slate-600 border-slate-200"
+                              : "bg-sky-50 text-[#0F294A] border-sky-200"
                           }`}
                         >
-                          {currentFlashcard.status}
+                          {currentFlashcard.status === "MASTERED"
+                            ? "Mastered"
+                            : "Study Card"}
                         </span>
                       </div>
 
@@ -3138,7 +3300,11 @@ export default function BlankCanvasPage() {
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md p-6 relative">
             <button
               type="button"
-              onClick={() => setShowGenerateModal(false)}
+              onClick={() => {
+                setShowGenerateModal(false);
+                setGenFiles([]);
+                setGenError(null);
+              }}
               className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1 rounded-lg"
             >
               <X className="w-4 h-4" />
@@ -3152,8 +3318,9 @@ export default function BlankCanvasPage() {
                 Generate a Custom Graph
               </h2>
               <p className="text-xs text-slate-500 mt-1">
-                Enter any subject or paste your syllabus—Gemini will build a
-                prerequisite path tailored to your chosen size.
+                Enter any subject, paste notes, or upload up to 5 syllabus PDFs
+                or images—Gemini will build a prerequisite path tailored to your
+                chosen size.
               </p>
             </div>
 
@@ -3195,14 +3362,61 @@ export default function BlankCanvasPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-                  Syllabus / Topics (optional)
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Syllabus / Topics (optional)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0F294A] bg-sky-50 hover:bg-sky-100 border border-sky-200 px-2.5 py-1 rounded-full transition"
+                  >
+                    <Upload className="w-3 h-3" />
+                    Upload PDF / Image / TXT
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,application/pdf,image/*,text/plain,text/markdown"
+                    onChange={handleSyllabusFileChange}
+                    className="hidden"
+                  />
+                </div>
+
+                {genFiles.length > 0 && (
+                  <div className="mb-2 space-y-1.5 max-h-28 overflow-y-auto pr-1">
+                    {genFiles.map((file, idx) => (
+                      <div
+                        key={`${file.name}-${idx}`}
+                        className="flex items-center justify-between gap-2 bg-sky-50 border border-sky-200 rounded-xl px-3 py-1.5 text-xs text-[#0F294A]"
+                      >
+                        <span className="inline-flex items-center gap-1.5 truncate font-medium">
+                          <FileText className="w-3.5 h-3.5 shrink-0" />
+                          {file.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setGenFiles((prev) =>
+                              prev.filter((_, i) => i !== idx)
+                            )
+                          }
+                          className="text-slate-400 hover:text-rose-600 shrink-0"
+                          aria-label={`Remove ${file.name}`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 <textarea
                   rows={4}
                   value={genSyllabus}
                   onChange={(e) => setGenSyllabus(e.target.value)}
-                  placeholder="Paste bullet points, chapters, or comma-separated topics..."
+                  placeholder="Paste bullet points, chapters, or upload syllabus PDFs/images above..."
                   className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
                 />
               </div>
@@ -3222,7 +3436,7 @@ export default function BlankCanvasPage() {
                 {generating ? (
                   <>
                     <RotateCcw className="w-4 h-4 animate-spin" />
-                    Generating {genNodeCount}-Node Graph...
+                    {GENERATE_STEPS[genStepIndex]}
                   </>
                 ) : (
                   <>
@@ -3242,7 +3456,10 @@ export default function BlankCanvasPage() {
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md p-6 relative">
             <button
               type="button"
-              onClick={() => setShowAuthModal(false)}
+              onClick={() => {
+                setShowAuthModal(false);
+                setShowPassword(false);
+              }}
               className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 p-1 rounded-lg"
             >
               <X className="w-4 h-4" />
@@ -3299,15 +3516,29 @@ export default function BlankCanvasPage() {
                 <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
                   Password
                 </label>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={authPassword}
-                  onChange={(e) => setAuthPassword(e.target.value)}
-                  placeholder="At least 6 characters"
-                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
-                />
+                <div className="relative">
+                  <input
+                    type={showPassword ? "text" : "password"}
+                    required
+                    minLength={6}
+                    value={authPassword}
+                    onChange={(e) => setAuthPassword(e.target.value)}
+                    placeholder="At least 6 characters"
+                    className="w-full rounded-xl border border-slate-300 pl-3.5 pr-10 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-[#0F294A] transition"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
               </div>
 
               {authError && (
@@ -3344,6 +3575,7 @@ export default function BlankCanvasPage() {
                     onClick={() => {
                       setAuthMode("register");
                       setAuthError(null);
+                      setShowPassword(false);
                     }}
                     className="font-semibold text-[#0F294A] hover:underline"
                   >
@@ -3358,6 +3590,7 @@ export default function BlankCanvasPage() {
                     onClick={() => {
                       setAuthMode("login");
                       setAuthError(null);
+                      setShowPassword(false);
                     }}
                     className="font-semibold text-[#0F294A] hover:underline"
                   >

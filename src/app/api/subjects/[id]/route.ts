@@ -2,8 +2,6 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
 
-const PROTECTED_SLUGS = new Set(["dbms", "operating-systems", "os"]);
-
 export async function DELETE(
   _req: Request,
   context: { params: Promise<{ id: string }> }
@@ -12,7 +10,7 @@ export async function DELETE(
     const session = await getSession();
     if (!session) {
       return NextResponse.json(
-        { error: "Please sign in to delete a custom graph." },
+        { error: "Please sign in to delete a graph." },
         { status: 401 }
       );
     }
@@ -27,7 +25,7 @@ export async function DELETE(
 
     const subject = await prisma.subject.findUnique({
       where: { id },
-      select: { id: true, slug: true, title: true, ownerId: true },
+      select: { id: true, ownerId: true },
     });
 
     if (!subject) {
@@ -37,20 +35,17 @@ export async function DELETE(
       );
     }
 
-    if (
-      subject.ownerId === null ||
-      PROTECTED_SLUGS.has(subject.slug.toLowerCase()) ||
-      ["dbms", "operating systems"].includes(subject.title.toLowerCase())
-    ) {
+    // Protect global starter templates (ownerId: null) used by guests and new signups
+    if (subject.ownerId === null) {
       return NextResponse.json(
-        { error: "Default seeded subjects cannot be deleted." },
+        { error: "Starter templates cannot be deleted." },
         { status: 403 }
       );
     }
 
     if (subject.ownerId !== session.userId) {
       return NextResponse.json(
-        { error: "You can only delete custom graphs that you created." },
+        { error: "You can only delete graphs that you own." },
         { status: 403 }
       );
     }

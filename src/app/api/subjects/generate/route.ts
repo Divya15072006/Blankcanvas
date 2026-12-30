@@ -9,6 +9,12 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 
 const MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
 
+const SyllabusFileSchema = z.object({
+  name: z.string().min(1),
+  mimeType: z.string().min(1),
+  data: z.string().min(1), // base64 string without data URL prefix
+});
+
 const GenerateSchema = z.object({
   title: z
     .string()
@@ -18,8 +24,9 @@ const GenerateSchema = z.object({
   syllabus: z
     .string()
     .trim()
-    .max(3000, "Keep syllabus notes under 3000 characters.")
+    .max(6000, "Keep syllabus notes under 6000 characters.")
     .optional(),
+  syllabusFiles: z.array(SyllabusFileSchema).max(5).optional(),
   nodeCount: z.union([z.literal(4), z.literal(6), z.literal(8)]).default(4),
 });
 
@@ -135,8 +142,8 @@ function buildFallbackNodes(
     `${title} Key Operations`,
     `${title} Design Patterns`,
     `${title} Performance`,
-    `${title} Trade-offs`,
-    `${title} Security & Reliability`,
+    `${title} Reliability`,
+    `${title} Security`,
     `Applied ${title} Systems`,
   ];
 
@@ -149,13 +156,13 @@ function buildFallbackNodes(
     slug: `${slugify(nodeTitle) || `concept-${idx + 1}`}-${idx + 1}`,
     title: nodeTitle.slice(0, 36),
     shortPrompt: `Explain ${nodeTitle} in plain English and why it matters in ${title}.`,
-    hint: `Break down what ${nodeTitle} does, when you use it, and one simple analogy.`,
+    hint: `Break down what ${nodeTitle} does, when you use it, and one concrete real-world example.`,
     keyTerms: [
       nodeTitle.toLowerCase(),
       title.toLowerCase(),
-      "purpose",
-      "example",
-      "trade-off",
+      "core mechanism",
+      "real-world use case",
+      "limitation",
     ],
   }));
 }
@@ -163,10 +170,17 @@ function buildFallbackNodes(
 async function generateNodesWithAI(
   title: string,
   nodeCount: number,
-  syllabus?: string
-): Promise<GeneratedNode[]> {
+  syllabus?: string,
+  syllabusFiles?: { name: string; mimeType: string; data: string }[]
+): Promise<{ nodes: GeneratedNode[]; usedFallback: boolean }> {
+  const fileNames = syllabusFiles?.map((f) => f.name).join(", ");
   const prompt = `You are designing a ${nodeCount}-node prerequisite learning graph for a student studying "${title}".
 ${syllabus ? `The student provided these topics/notes:\n${syllabus}` : ""}
+${
+  syllabusFiles && syllabusFiles.length > 0
+    ? `The student attached ${syllabusFiles.length} syllabus file(s): ${fileNames}. Read all of them carefully and base the ${nodeCount} nodes directly on the key topics inside them.`
+    : ""
+}
 
 Return ONLY valid JSON matching this exact structure:
 {
@@ -176,54 +190,82 @@ Return ONLY valid JSON matching this exact structure:
       "title": "Concise Node Title (max 30 chars)",
       "shortPrompt": "One clear plain-English question asking the student to explain this concept.",
       "hint": "One helpful analogy or nudge without giving away the whole answer.",
-      "keyTerms": ["term1", "term2", "term3", "term4", "term5"]
+      "keyTerms": ["specific technical term 1", "term 2", "term 3", "term 4", "term 5"]
     }
   ]
 }
 
 Rules:
 - Exactly ${nodeCount} nodes ordered from foundational (index 0) to intermediate to capstone (index ${nodeCount - 1}).
-- Keep titles crisp so they fit cleanly inside a diagram box.`;
+- Keep titles crisp so they fit cleanly inside a diagram box.
+- Every item in "keyTerms" MUST be a specific, domain-relevant technical term for that exact node (e.g., for "S3 bucket": ["object storage", "bucket", "durability", "access policy", "static hosting"]).
+- NEVER use generic filler words like "purpose", "example", "trade-off", "concept", "overview", or "definition" in keyTerms.`;
+
+  const contents =
+    syllabusFiles && syllabusFiles.length > 0
+      ? [
+          {
+            role: "user",
+            parts: [
+              { text: prompt },
+              ...syllabusFiles.map((file) => ({
+                inlineData: {
+                  mimeType: file.mimeType,
+                  data: file.data,
+                },
+              })),
+            ],
+          },
+        ]
+      : prompt;
 
   for (const model of MODELS) {
     try {
       const response = await withTimeout(
         ai.models.generateContent({
           model,
-          contents: prompt,
+          contents,
           config: { responseMimeType: "application/json" },
         }),
-        7000
+        30000
       );
 
-      const parsed = JSON.parse(response.text ?? "{}");
+      const rawText = (response.text ?? "{}")
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/, "")
+        .trim();
+
+      const parsed = JSON.parse(rawText);
       if (Array.isArray(parsed.nodes) && parsed.nodes.length === nodeCount) {
-        return parsed.nodes.map((n: Record<string, unknown>, idx: number) => ({
-          slug:
-            typeof n.slug === "string" && n.slug.trim()
-              ? `${slugify(n.slug)}-${idx + 1}`
-              : `node-${idx + 1}`,
-          title:
-            typeof n.title === "string" && n.title.trim()
-              ? n.title.trim().slice(0, 36)
-              : `Concept ${idx + 1}`,
-          shortPrompt:
-            typeof n.shortPrompt === "string" && n.shortPrompt.trim()
-              ? n.shortPrompt.trim()
-              : `Explain concept ${idx + 1} of ${title} in plain English.`,
-          hint:
-            typeof n.hint === "string" && n.hint.trim()
-              ? n.hint.trim()
-              : "Think of a simple everyday analogy.",
-          keyTerms: Array.isArray(n.keyTerms)
-            ? n.keyTerms
-                .filter(
-                  (t): t is string =>
-                    typeof t === "string" && t.trim().length > 0
-                )
-                .slice(0, 6)
-            : [title.toLowerCase(), "concept", "example"],
-        }));
+        const nodes = parsed.nodes.map(
+          (n: Record<string, unknown>, idx: number) => ({
+            slug:
+              typeof n.slug === "string" && n.slug.trim()
+                ? `${slugify(n.slug)}-${idx + 1}`
+                : `node-${idx + 1}`,
+            title:
+              typeof n.title === "string" && n.title.trim()
+                ? n.title.trim().slice(0, 36)
+                : `Concept ${idx + 1}`,
+            shortPrompt:
+              typeof n.shortPrompt === "string" && n.shortPrompt.trim()
+                ? n.shortPrompt.trim()
+                : `Explain concept ${idx + 1} of ${title} in plain English.`,
+            hint:
+              typeof n.hint === "string" && n.hint.trim()
+                ? n.hint.trim()
+                : "Think of a simple everyday analogy.",
+            keyTerms: Array.isArray(n.keyTerms)
+              ? n.keyTerms
+                  .filter(
+                    (t): t is string =>
+                      typeof t === "string" && t.trim().length > 0
+                  )
+                  .slice(0, 6)
+              : [title.toLowerCase(), "core mechanism"],
+          })
+        );
+        return { nodes, usedFallback: false };
       }
     } catch (err) {
       console.warn(
@@ -236,7 +278,10 @@ Rules:
   console.warn(
     "All Gemini models unavailable for graph generation, using fallback."
   );
-  return buildFallbackNodes(title, nodeCount, syllabus);
+  return {
+    nodes: buildFallbackNodes(title, nodeCount, syllabus),
+    usedFallback: true,
+  };
 }
 
 export async function POST(req: Request) {
@@ -258,14 +303,32 @@ export async function POST(req: Request) {
       );
     }
 
-    const { title, syllabus, nodeCount } = parsed.data;
+    const { title, syllabus, syllabusFiles, nodeCount } = parsed.data;
+
+    // Prevent duplicate subject titles (case-insensitive) for this user
+    const existing = await prisma.subject.findFirst({
+      where: {
+        ownerId: session.userId,
+        title: { equals: title, mode: "insensitive" },
+      },
+      select: { id: true, title: true },
+    });
+
+    if (existing) {
+      return NextResponse.json(
+        { error: `You already have a graph named "${existing.title}".` },
+        { status: 409 }
+      );
+    }
+
     const baseSlug = slugify(title) || "custom-subject";
     const uniqueSlug = `${baseSlug}-${Date.now().toString(36)}`;
 
-    const generatedNodes = await generateNodesWithAI(
+    const { nodes: generatedNodes, usedFallback } = await generateNodesWithAI(
       title,
       nodeCount,
-      syllabus
+      syllabus,
+      syllabusFiles
     );
     const layout = getLayout(nodeCount);
 
@@ -275,6 +338,8 @@ export async function POST(req: Request) {
         title,
         description: syllabus
           ? syllabus.slice(0, 140)
+          : syllabusFiles && syllabusFiles.length > 0
+          ? `Generated from ${syllabusFiles.length} file(s) (${nodeCount} nodes).`
           : `Custom ${title} prerequisite graph (${nodeCount} nodes).`,
         ownerId: session.userId,
       },
@@ -316,7 +381,10 @@ export async function POST(req: Request) {
       }
     }
 
-    return NextResponse.json({ subjectId: subject.id }, { status: 201 });
+    return NextResponse.json(
+      { subjectId: subject.id, usedFallback },
+      { status: 201 }
+    );
   } catch (error) {
     console.error("POST /api/subjects/generate error:", error);
     return NextResponse.json(
