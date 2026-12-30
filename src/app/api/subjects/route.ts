@@ -8,6 +8,13 @@ export async function GET() {
     const session = await getSession();
 
     const subjects = await prisma.subject.findMany({
+      where: session
+        ? {
+            OR: [{ ownerId: null }, { ownerId: session.userId }],
+          }
+        : {
+            ownerId: null,
+          },
       orderBy: { createdAt: "asc" },
       include: {
         nodes: {
@@ -37,6 +44,7 @@ export async function GET() {
       slug: subject.slug,
       title: subject.title,
       description: subject.description,
+      ownerId: subject.ownerId,
       edges: subject.edges,
       nodes: subject.nodes.map((node) => {
         const nodeWithRelations = node as typeof node & {

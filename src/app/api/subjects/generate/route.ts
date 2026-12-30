@@ -7,7 +7,7 @@ import { getSession } from "@/lib/auth";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 
-const MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"];
+const MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
 
 const GenerateSchema = z.object({
   title: z
@@ -18,8 +18,9 @@ const GenerateSchema = z.object({
   syllabus: z
     .string()
     .trim()
-    .max(2000, "Keep syllabus notes under 2000 characters.")
+    .max(3000, "Keep syllabus notes under 3000 characters.")
     .optional(),
+  nodeCount: z.union([z.literal(4), z.literal(6), z.literal(8)]).default(4),
 });
 
 interface GeneratedNode {
@@ -30,6 +31,20 @@ interface GeneratedNode {
   keyTerms: string[];
 }
 
+interface LayoutSpec {
+  coords: { x: number; y: number; xpReward: number }[];
+  edges: [number, number][];
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error("Gemini request timed out")), ms)
+    ),
+  ]);
+}
+
 function slugify(text: string): string {
   return text
     .toLowerCase()
@@ -38,25 +53,101 @@ function slugify(text: string): string {
     .slice(0, 40);
 }
 
-function buildFallbackNodes(title: string, syllabus?: string): GeneratedNode[] {
+function getLayout(nodeCount: 4 | 6 | 8): LayoutSpec {
+  if (nodeCount === 6) {
+    return {
+      coords: [
+        { x: 115, y: 200, xpReward: 50 },
+        { x: 315, y: 115, xpReward: 65 },
+        { x: 315, y: 285, xpReward: 65 },
+        { x: 525, y: 115, xpReward: 85 },
+        { x: 525, y: 285, xpReward: 85 },
+        { x: 735, y: 200, xpReward: 120 },
+      ],
+      edges: [
+        [0, 1],
+        [0, 2],
+        [1, 3],
+        [2, 4],
+        [3, 5],
+        [4, 5],
+      ],
+    };
+  }
+
+  if (nodeCount === 8) {
+    return {
+      coords: [
+        { x: 110, y: 200, xpReward: 50 },
+        { x: 275, y: 100, xpReward: 60 },
+        { x: 275, y: 300, xpReward: 60 },
+        { x: 455, y: 80, xpReward: 75 },
+        { x: 455, y: 200, xpReward: 75 },
+        { x: 455, y: 320, xpReward: 75 },
+        { x: 635, y: 140, xpReward: 95 },
+        { x: 635, y: 260, xpReward: 120 },
+      ],
+      edges: [
+        [0, 1],
+        [0, 2],
+        [1, 3],
+        [1, 4],
+        [2, 4],
+        [2, 5],
+        [3, 6],
+        [4, 6],
+        [4, 7],
+        [5, 7],
+      ],
+    };
+  }
+
+  return {
+    coords: [
+      { x: 130, y: 200, xpReward: 50 },
+      { x: 420, y: 120, xpReward: 75 },
+      { x: 420, y: 280, xpReward: 100 },
+      { x: 710, y: 200, xpReward: 120 },
+    ],
+    edges: [
+      [0, 1],
+      [0, 2],
+      [1, 3],
+      [2, 3],
+    ],
+  };
+}
+
+function buildFallbackNodes(
+  title: string,
+  nodeCount: number,
+  syllabus?: string
+): GeneratedNode[] {
   const customTopics = (syllabus || "")
     .split(/[\n,;]+/)
-    .map((t) => t.trim())
+    .map((t) => t.replace(/^[-*•\d.)\s]+/, "").trim())
     .filter((t) => t.length >= 3)
-    .slice(0, 4);
+    .slice(0, nodeCount);
 
   const defaults = [
     `${title} Fundamentals`,
-    `Core ${title} Mechanics`,
-    `${title} Trade-offs & Patterns`,
+    `Core ${title} Architecture`,
+    `${title} Key Operations`,
+    `${title} Design Patterns`,
+    `${title} Performance`,
+    `${title} Trade-offs`,
+    `${title} Security & Reliability`,
     `Applied ${title} Systems`,
   ];
 
-  const titles = [0, 1, 2, 3].map((i) => customTopics[i] || defaults[i]);
+  const titles = Array.from(
+    { length: nodeCount },
+    (_, i) => customTopics[i] || defaults[i] || `${title} Topic ${i + 1}`
+  );
 
   return titles.map((nodeTitle, idx) => ({
     slug: `${slugify(nodeTitle) || `concept-${idx + 1}`}-${idx + 1}`,
-    title: nodeTitle.slice(0, 40),
+    title: nodeTitle.slice(0, 36),
     shortPrompt: `Explain ${nodeTitle} in plain English and why it matters in ${title}.`,
     hint: `Break down what ${nodeTitle} does, when you use it, and one simple analogy.`,
     keyTerms: [
@@ -71,9 +162,10 @@ function buildFallbackNodes(title: string, syllabus?: string): GeneratedNode[] {
 
 async function generateNodesWithAI(
   title: string,
+  nodeCount: number,
   syllabus?: string
 ): Promise<GeneratedNode[]> {
-  const prompt = `You are designing a 4-node prerequisite learning graph for a student studying "${title}".
+  const prompt = `You are designing a ${nodeCount}-node prerequisite learning graph for a student studying "${title}".
 ${syllabus ? `The student provided these topics/notes:\n${syllabus}` : ""}
 
 Return ONLY valid JSON matching this exact structure:
@@ -81,7 +173,7 @@ Return ONLY valid JSON matching this exact structure:
   "nodes": [
     {
       "slug": "short-kebab-case-slug",
-      "title": "Concise Node Title (max 32 chars)",
+      "title": "Concise Node Title (max 30 chars)",
       "shortPrompt": "One clear plain-English question asking the student to explain this concept.",
       "hint": "One helpful analogy or nudge without giving away the whole answer.",
       "keyTerms": ["term1", "term2", "term3", "term4", "term5"]
@@ -90,19 +182,22 @@ Return ONLY valid JSON matching this exact structure:
 }
 
 Rules:
-- Exactly 4 nodes ordered from foundational (index 0) to intermediate (index 1 & 2) to capstone (index 3).
-- Keep titles crisp so they fit inside a diagram box.`;
+- Exactly ${nodeCount} nodes ordered from foundational (index 0) to intermediate to capstone (index ${nodeCount - 1}).
+- Keep titles crisp so they fit cleanly inside a diagram box.`;
 
   for (const model of MODELS) {
     try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: { responseMimeType: "application/json" },
-      });
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: { responseMimeType: "application/json" },
+        }),
+        7000
+      );
 
       const parsed = JSON.parse(response.text ?? "{}");
-      if (Array.isArray(parsed.nodes) && parsed.nodes.length === 4) {
+      if (Array.isArray(parsed.nodes) && parsed.nodes.length === nodeCount) {
         return parsed.nodes.map((n: Record<string, unknown>, idx: number) => ({
           slug:
             typeof n.slug === "string" && n.slug.trim()
@@ -110,7 +205,7 @@ Rules:
               : `node-${idx + 1}`,
           title:
             typeof n.title === "string" && n.title.trim()
-              ? n.title.trim().slice(0, 40)
+              ? n.title.trim().slice(0, 36)
               : `Concept ${idx + 1}`,
           shortPrompt:
             typeof n.shortPrompt === "string" && n.shortPrompt.trim()
@@ -122,26 +217,27 @@ Rules:
               : "Think of a simple everyday analogy.",
           keyTerms: Array.isArray(n.keyTerms)
             ? n.keyTerms
-                .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+                .filter(
+                  (t): t is string =>
+                    typeof t === "string" && t.trim().length > 0
+                )
                 .slice(0, 6)
             : [title.toLowerCase(), "concept", "example"],
         }));
       }
     } catch (err) {
-      console.warn(`Generate graph model ${model} unavailable, trying next...`, err);
+      console.warn(
+        `Generate graph model ${model} unavailable/timed out, trying next...`,
+        err
+      );
     }
   }
 
-  console.warn("All Gemini models unavailable for graph generation, using fallback.");
-  return buildFallbackNodes(title, syllabus);
+  console.warn(
+    "All Gemini models unavailable for graph generation, using fallback."
+  );
+  return buildFallbackNodes(title, nodeCount, syllabus);
 }
-
-const NODE_COORDS = [
-  { x: 120, y: 200, status: NodeStatus.UNLOCKED, xpReward: 50, orderIndex: 1 },
-  { x: 380, y: 120, status: NodeStatus.LOCKED, xpReward: 75, orderIndex: 2 },
-  { x: 380, y: 280, status: NodeStatus.LOCKED, xpReward: 100, orderIndex: 3 },
-  { x: 640, y: 200, status: NodeStatus.LOCKED, xpReward: 120, orderIndex: 4 },
-];
 
 export async function POST(req: Request) {
   try {
@@ -162,11 +258,16 @@ export async function POST(req: Request) {
       );
     }
 
-    const { title, syllabus } = parsed.data;
+    const { title, syllabus, nodeCount } = parsed.data;
     const baseSlug = slugify(title) || "custom-subject";
     const uniqueSlug = `${baseSlug}-${Date.now().toString(36)}`;
 
-    const generatedNodes = await generateNodesWithAI(title, syllabus);
+    const generatedNodes = await generateNodesWithAI(
+      title,
+      nodeCount,
+      syllabus
+    );
+    const layout = getLayout(nodeCount);
 
     const subject = await prisma.subject.create({
       data: {
@@ -174,15 +275,16 @@ export async function POST(req: Request) {
         title,
         description: syllabus
           ? syllabus.slice(0, 140)
-          : `Custom ${title} prerequisite graph.`,
+          : `Custom ${title} prerequisite graph (${nodeCount} nodes).`,
+        ownerId: session.userId,
       },
     });
 
     const createdNodeIds: string[] = [];
 
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < nodeCount; i++) {
       const nodeData = generatedNodes[i];
-      const layout = NODE_COORDS[i];
+      const spec = layout.coords[i];
 
       const created = await prisma.conceptNode.create({
         data: {
@@ -192,31 +294,26 @@ export async function POST(req: Request) {
           shortPrompt: nodeData.shortPrompt,
           hint: nodeData.hint,
           keyTerms: nodeData.keyTerms,
-          x: layout.x,
-          y: layout.y,
-          status: layout.status,
-          xpReward: layout.xpReward,
-          orderIndex: layout.orderIndex,
+          x: spec.x,
+          y: spec.y,
+          status: i === 0 ? NodeStatus.UNLOCKED : NodeStatus.LOCKED,
+          xpReward: spec.xpReward,
+          orderIndex: i + 1,
         },
       });
       createdNodeIds.push(created.id);
     }
 
-    const edges = [
-      [createdNodeIds[0], createdNodeIds[1]],
-      [createdNodeIds[0], createdNodeIds[2]],
-      [createdNodeIds[1], createdNodeIds[3]],
-      [createdNodeIds[2], createdNodeIds[3]],
-    ];
-
-    for (const [fromNodeId, toNodeId] of edges) {
-      await prisma.conceptEdge.create({
-        data: {
-          subjectId: subject.id,
-          fromNodeId,
-          toNodeId,
-        },
-      });
+    for (const [fromIdx, toIdx] of layout.edges) {
+      if (createdNodeIds[fromIdx] && createdNodeIds[toIdx]) {
+        await prisma.conceptEdge.create({
+          data: {
+            subjectId: subject.id,
+            fromNodeId: createdNodeIds[fromIdx],
+            toNodeId: createdNodeIds[toIdx],
+          },
+        });
+      }
     }
 
     return NextResponse.json({ subjectId: subject.id }, { status: 201 });

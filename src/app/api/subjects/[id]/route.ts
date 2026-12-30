@@ -27,7 +27,7 @@ export async function DELETE(
 
     const subject = await prisma.subject.findUnique({
       where: { id },
-      select: { id: true, slug: true, title: true },
+      select: { id: true, slug: true, title: true, ownerId: true },
     });
 
     if (!subject) {
@@ -38,11 +38,19 @@ export async function DELETE(
     }
 
     if (
+      subject.ownerId === null ||
       PROTECTED_SLUGS.has(subject.slug.toLowerCase()) ||
       ["dbms", "operating systems"].includes(subject.title.toLowerCase())
     ) {
       return NextResponse.json(
         { error: "Default seeded subjects cannot be deleted." },
+        { status: 403 }
+      );
+    }
+
+    if (subject.ownerId !== session.userId) {
+      return NextResponse.json(
+        { error: "You can only delete custom graphs that you created." },
         { status: 403 }
       );
     }

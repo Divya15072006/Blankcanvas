@@ -14,15 +14,15 @@ enum NodeStatus {
 }
 
 model User {
-  id           String   @id @default(cuid())
+  id           String               @id @default(cuid())
   name         String
-  email        String   @unique
+  email        String               @unique
   passwordHash String
-  createdAt    DateTime @default(now())
-
-  progress  UserNodeProgress[]
-  attempts  ExplanationAttempt[]
-  bridges   BridgeChallenge[]
+  createdAt    DateTime             @default(now())
+  progress     UserNodeProgress[]
+  attempts     ExplanationAttempt[]
+  bridges      BridgeChallenge[]
+  subjects     Subject[]
 }
 
 model Subject {
@@ -30,9 +30,12 @@ model Subject {
   slug        String        @unique
   title       String
   description String?
+  ownerId     String?
+  owner       User?         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   createdAt   DateTime      @default(now())
   nodes       ConceptNode[]
   edges       ConceptEdge[]
+ 
 }
 
 model ConceptNode {

@@ -90,35 +90,43 @@ export async function GET() {
       where: { userId: session.userId },
       orderBy: { createdAt: "desc" },
       take: 20,
-      include: {
-        fromNode: {
-          select: {
-            id: true,
-            title: true,
-            subject: { select: { title: true } },
-          },
-        },
-        toNode: {
-          select: {
-            id: true,
-            title: true,
-            subject: { select: { title: true } },
-          },
-        },
+    });
+
+    if (bridges.length === 0) {
+      return NextResponse.json({ bridges: [] });
+    }
+
+    const nodeIds = Array.from(
+      new Set(bridges.flatMap((b) => [b.fromNodeId, b.toNodeId]))
+    );
+
+    const nodes = await prisma.conceptNode.findMany({
+      where: { id: { in: nodeIds } },
+      select: {
+        id: true,
+        title: true,
+        subject: { select: { title: true } },
       },
     });
 
-    const formatted = bridges.map((b) => ({
-      id: b.id,
-      fromTitle: b.fromNode.title,
-      fromSubject: b.fromNode.subject.title,
-      toTitle: b.toNode.title,
-      toSubject: b.toNode.subject.title,
-      userBridge: b.userBridge,
-      score: b.score,
-      feedback: b.feedback,
-      createdAt: b.createdAt,
-    }));
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+
+    const formatted = bridges.map((b) => {
+      const fromNode = nodeMap.get(b.fromNodeId);
+      const toNode = nodeMap.get(b.toNodeId);
+
+      return {
+        id: b.id,
+        fromTitle: fromNode?.title ?? "Deleted Concept",
+        fromSubject: fromNode?.subject.title ?? "Unknown",
+        toTitle: toNode?.title ?? "Deleted Concept",
+        toSubject: toNode?.subject.title ?? "Unknown",
+        userBridge: b.userBridge,
+        score: b.score,
+        feedback: b.feedback,
+        createdAt: b.createdAt,
+      };
+    });
 
     return NextResponse.json({ bridges: formatted });
   } catch (error) {
