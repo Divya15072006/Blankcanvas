@@ -1,21 +1,13 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
 import { GoogleGenAI } from "@google/genai";
-import { NodeStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
-
-const MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
-
-const GradeSchema = z.object({
-  nodeId: z.string().min(1),
-  explanation: z
-    .string()
-    .trim()
-    .min(10, "Write at least a short sentence explaining the concept."),
-});
+const MODELS = [
+  "gemini-3.5-flash-lite", // Fastest primary model
+  "gemini-helium",         // First fallback
+  "gemini-3.8-flash",      // Second stable fallback
+];
 
 interface GradeResult {
   score: number;
@@ -26,250 +18,210 @@ interface GradeResult {
   misconception: string | null;
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error("Gemini request timed out")), ms)
-    ),
-  ]);
-}
-
-function localGradeFallback(
-  title: string,
-  keyTerms: string[],
-  explanation: string
-): GradeResult {
-  const lower = explanation.toLowerCase();
-  const matchedTerms = keyTerms.filter((term) =>
-    lower.includes(term.toLowerCase())
-  );
-  const missingTerms = keyTerms.filter(
-    (term) => !lower.includes(term.toLowerCase())
-  );
-
-  const termRatio =
-    keyTerms.length > 0 ? matchedTerms.length / keyTerms.length : 0.5;
-  const wordBonus = Math.min(20, Math.floor(explanation.split(/\s+/).length / 2));
-  const score = Math.max(
-    45,
-    Math.min(92, Math.round(40 + termRatio * 45 + wordBonus))
-  );
-  const passed = score >= 70;
-
-  return {
-    score,
-    passed,
-    feedback: passed
-      ? `Solid plain-English explanation of ${title}! (Graded with local fallback while Gemini was slow.)`
-      : `You're on the right track for ${title}. Try including a couple of the missing terms below and resubmit.`,
-    matchedTerms,
-    missingTerms,
-    misconception: null,
-  };
-}
-
-async function gradeExplanation(
-  title: string,
-  shortPrompt: string,
-  keyTerms: string[],
-  explanation: string
-): Promise<GradeResult> {
-  const prompt = `You are a friendly CS tutor grading a student's plain-English explanation.
-Concept: "${title}"
-Prompt asked: "${shortPrompt}"
-Key terms to look for: ${JSON.stringify(keyTerms)}
-Student's explanation: "${explanation}"
-
-Return ONLY valid JSON with this exact shape:
-{
-  "score": integer from 0 to 100,
-  "passed": boolean (true if score >= 70),
-  "feedback": "1-2 clear, encouraging sentences explaining what they nailed or what to refine",
-  "matchedTerms": ["terms from the key terms list they clearly covered"],
-  "missingTerms": ["terms from the key terms list they missed"],
-  "misconception": string or null
-}`;
+async function gradeWithFallback(
+  ai: GoogleGenAI,
+  prompt: string
+): Promise<{ text: string; modelUsed: string }> {
+  let lastError: unknown;
 
   for (const model of MODELS) {
     try {
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: { responseMimeType: "application/json" },
-        }),
-        6000
-      );
-
-      const parsed = JSON.parse(response.text ?? "{}");
-      const score =
-        typeof parsed.score === "number"
-          ? Math.max(0, Math.min(100, Math.round(parsed.score)))
-          : 70;
-
-      return {
-        score,
-        passed: typeof parsed.passed === "boolean" ? parsed.passed : score >= 70,
-        feedback:
-          typeof parsed.feedback === "string" && parsed.feedback.trim()
-            ? parsed.feedback.trim()
-            : "Nice explanation!",
-        matchedTerms: Array.isArray(parsed.matchedTerms)
-          ? parsed.matchedTerms.filter((t: unknown): t is string => typeof t === "string")
-          : [],
-        missingTerms: Array.isArray(parsed.missingTerms)
-          ? parsed.missingTerms.filter((t: unknown): t is string => typeof t === "string")
-          : [],
-        misconception:
-          typeof parsed.misconception === "string" && parsed.misconception.trim()
-            ? parsed.misconception.trim()
-            : null,
-      };
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0.2,
+        },
+      });
+      const text = response.text;
+      if (text) return { text, modelUsed: model };
     } catch (err) {
-      console.warn(`Grade model ${model} failed/timed out, trying next...`, err);
+      lastError = err;
+      // Try next model in fallback chain
     }
   }
 
-  console.warn("All Gemini models unavailable for grading, using local fallback.");
-  return localGradeFallback(title, keyTerms, explanation);
+  throw lastError ?? new Error("All Gemini models failed to respond.");
 }
 
 export async function POST(req: Request) {
   try {
     const session = await getSession();
     if (!session) {
-      return NextResponse.json(
-        { error: "Please sign in to grade your explanation." },
-        { status: 401 }
-      );
+      return NextResponse.json({ error: "Please sign in first." }, { status: 401 });
     }
 
     const body = await req.json();
-    const parsed = GradeSchema.safeParse(body);
+    const nodeId = typeof body.nodeId === "string" ? body.nodeId.trim() : "";
+    const explanation =
+      typeof body.explanation === "string" ? body.explanation.trim() : "";
 
-    if (!parsed.success) {
+    if (!nodeId || explanation.length < 10) {
       return NextResponse.json(
-        { error: parsed.error.issues[0]?.message || "Invalid request" },
+        { error: "Write at least a short sentence explaining the concept." },
         { status: 400 }
       );
     }
 
-    const { nodeId, explanation } = parsed.data;
-
     const node = await prisma.conceptNode.findUnique({
       where: { id: nodeId },
-      include: { subject: true },
+      include: {
+        subject: {
+          select: { id: true, title: true, ownerId: true },
+        },
+      },
     });
 
     if (!node) {
-      return NextResponse.json({ error: "Node not found" }, { status: 404 });
+      return NextResponse.json({ error: "Concept node not found." }, { status: 404 });
     }
 
-    const result = await gradeExplanation(
-      node.title,
-      node.shortPrompt,
-      node.keyTerms,
-      explanation
-    );
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return NextResponse.json(
+        { error: "GEMINI_API_KEY is not configured on the server." },
+        { status: 500 }
+      );
+    }
 
-    // Save attempt for this user
+    const ai = new GoogleGenAI({ apiKey });
+
+    const prompt = `You are a friendly, encouraging college tutor grading a student's plain-English explanation of a concept.
+
+Subject: ${node.subject.title}
+Concept: ${node.title}
+Prompt asked: ${node.shortPrompt}
+Expected key terms: ${(node.keyTerms || []).join(", ") || "core ideas of the topic"}
+
+Student's explanation:
+"""
+${explanation}
+"""
+
+Return ONLY valid JSON matching this exact shape:
+{
+  "score": <integer 0 to 100>,
+  "passed": <boolean, true if score >= 70>,
+  "feedback": "<2-3 concise, encouraging sentences explaining what they nailed and what to add>",
+  "matchedTerms": [<strings from expected key terms that the student covered>],
+  "missingTerms": [<strings from expected key terms that are still missing>],
+  "misconception": <string describing any major misconception, or null if none>
+}`;
+
+    const { text, modelUsed } = await gradeWithFallback(ai, prompt);
+
+    let parsed: GradeResult;
+    try {
+      const raw = JSON.parse(text);
+      const score = Math.max(0, Math.min(100, Math.round(Number(raw.score) || 0)));
+      parsed = {
+        score,
+        passed: score >= 70,
+        feedback:
+          typeof raw.feedback === "string" && raw.feedback.trim()
+            ? raw.feedback.trim()
+            : "Good effort! Try mentioning a couple more key terms.",
+        matchedTerms: Array.isArray(raw.matchedTerms)
+          ? raw.matchedTerms.map(String)
+          : [],
+        missingTerms: Array.isArray(raw.missingTerms)
+          ? raw.missingTerms.map(String)
+          : [],
+        misconception:
+          typeof raw.misconception === "string" && raw.misconception.trim()
+            ? raw.misconception.trim()
+            : null,
+      };
+    } catch {
+      return NextResponse.json(
+        { error: "Received an unreadable response from Gemini. Please try again." },
+        { status: 502 }
+      );
+    }
+
+    // Save the attempt
     await prisma.explanationAttempt.create({
       data: {
         userId: session.userId,
         nodeId: node.id,
         explanation,
-        score: result.score,
-        passed: result.passed,
-        feedback: result.feedback,
-        matchedTerms: result.matchedTerms,
-        missingTerms: result.missingTerms,
-        misconception: result.misconception,
+        score: parsed.score,
+        passed: parsed.passed,
+        feedback: parsed.feedback,
+        matchedTerms: parsed.matchedTerms,
+        missingTerms: parsed.missingTerms,
+        misconception: parsed.misconception,
       },
     });
 
-    // Update user's progress on this node
-    const existingProgress = await prisma.userNodeProgress.findUnique({
-      where: {
-        userId_nodeId: {
-          userId: session.userId,
-          nodeId: node.id,
-        },
-      },
-    });
-
-    const newBestScore = Math.max(existingProgress?.bestScore ?? 0, result.score);
-    const newStatus: NodeStatus =
-      result.passed || existingProgress?.status === NodeStatus.MASTERED
-        ? NodeStatus.MASTERED
-        : NodeStatus.UNLOCKED;
-
-    await prisma.userNodeProgress.upsert({
-      where: {
-        userId_nodeId: {
-          userId: session.userId,
-          nodeId: node.id,
-        },
-      },
-      update: {
-        bestScore: newBestScore,
-        status: newStatus,
-      },
-      create: {
-        userId: session.userId,
-        nodeId: node.id,
-        bestScore: newBestScore,
-        status: newStatus,
-      },
-    });
-
-    // Unlock downstream nodes if this node is mastered
+    // Update node status & bestScore if passed
+    const newBestScore = Math.max(node.bestScore ?? 0, parsed.score);
     const unlockedNodeIds: string[] = [];
-    if (result.passed) {
-      const outgoingEdges = await prisma.conceptEdge.findMany({
-        where: { fromNodeId: node.id },
+
+    if (parsed.passed) {
+      await prisma.conceptNode.update({
+        where: { id: node.id },
+        data: {
+          status: "MASTERED",
+          bestScore: newBestScore,
+        },
       });
 
-      for (const edge of outgoingEdges) {
-        const targetProgress = await prisma.userNodeProgress.findUnique({
-          where: {
-            userId_nodeId: {
-              userId: session.userId,
-              nodeId: edge.toNodeId,
-            },
-          },
-        });
+      // Find outgoing edges to unlock dependent nodes
+      const outgoing = await prisma.conceptEdge.findMany({
+        where: { fromNodeId: node.id },
+        select: { toNodeId: true },
+      });
 
-        if (!targetProgress || targetProgress.status === NodeStatus.LOCKED) {
-          await prisma.userNodeProgress.upsert({
-            where: {
-              userId_nodeId: {
-                userId: session.userId,
-                nodeId: edge.toNodeId,
-              },
-            },
-            update: { status: NodeStatus.UNLOCKED },
-            create: {
-              userId: session.userId,
-              nodeId: edge.toNodeId,
-              status: NodeStatus.UNLOCKED,
-              bestScore: 0,
-            },
+      for (const edge of outgoing) {
+        const target = await prisma.conceptNode.findUnique({
+          where: { id: edge.toNodeId },
+          select: { id: true, status: true },
+        });
+        if (target && target.status === "LOCKED") {
+          await prisma.conceptNode.update({
+            where: { id: target.id },
+            data: { status: "UNLOCKED" },
           });
-          unlockedNodeIds.push(edge.toNodeId);
+          unlockedNodeIds.push(target.id);
         }
       }
+    } else if (newBestScore !== node.bestScore) {
+      await prisma.conceptNode.update({
+        where: { id: node.id },
+        data: { bestScore: newBestScore },
+      });
     }
 
     return NextResponse.json({
-      result,
+      result: parsed,
       unlockedNodeIds,
+      modelUsed,
     });
-  } catch (error) {
-    console.error("POST /api/grade error:", error);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isRateLimit =
+      message.includes("429") ||
+      message.toLowerCase().includes("quota") ||
+      message.toLowerCase().includes("rate limit");
+
+    if (isRateLimit) {
+      return NextResponse.json(
+        {
+          error:
+            "AI grading is temporarily busy. Please wait a few seconds and try again.",
+        },
+        { status: 429 }
+      );
+    }
+
     return NextResponse.json(
-      { error: "Failed to grade explanation" },
-      { status: 500 }
+      {
+        error:
+          "Could not reach Gemini right now. Please try submitting your explanation again.",
+      },
+      { status: 503 }
     );
   }
 }

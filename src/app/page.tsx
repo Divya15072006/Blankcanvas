@@ -37,6 +37,7 @@ import {
   Eye,
   EyeOff,
   Upload,
+  Pencil,
 } from "lucide-react";
 
 interface User {
@@ -156,6 +157,40 @@ const GRADE_STEPS = [
   "Scoring with Gemini...",
 ];
 
+async function compressImageFile(
+  file: File,
+  maxWidth = 1600,
+  quality = 0.8
+): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("Failed to read image"));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Failed to decode image"));
+    el.src = dataUrl;
+  });
+
+  const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+  const width = Math.round(img.width * scale);
+  const height = Math.round(img.height * scale);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas unavailable");
+  ctx.drawImage(img, 0, 0, width, height);
+
+  // Returns pure base64 without the data:image/jpeg;base64, prefix
+  return canvas.toDataURL("image/jpeg", quality).split(",")[1];
+}
+
 function toDayKey(dateInput: string | Date): string {
   const d = new Date(dateInput);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
@@ -229,6 +264,11 @@ export default function BlankCanvasPage() {
 
   // Needs Work filter state
   const [showNeedsWork, setShowNeedsWork] = useState(false);
+
+  // Inline rename subject state
+  const [isRenamingSubject, setIsRenamingSubject] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
 
   // Auth modal state
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -469,7 +509,7 @@ export default function BlankCanvasPage() {
     if (selectedFiles.length === 0) return;
     setGenError(null);
 
-    const maxBytes = 10 * 1024 * 1024; // 10 MB per file
+    const maxPdfBytes = 10 * 1024 * 1024; // 10 MB per PDF
     const maxFiles = 5;
 
     const newAttachments: SyllabusFilePayload[] = [];
@@ -477,11 +517,6 @@ export default function BlankCanvasPage() {
 
     try {
       for (const file of selectedFiles) {
-        if (file.size > maxBytes) {
-          setGenError(`"${file.name}" is larger than 10 MB.`);
-          continue;
-        }
-
         const lowerName = file.name.toLowerCase();
         const isPdf =
           file.type === "application/pdf" || lowerName.endsWith(".pdf");
@@ -503,9 +538,24 @@ export default function BlankCanvasPage() {
           continue;
         }
 
+        if (isPdf && file.size > maxPdfBytes) {
+          setGenError(
+            `"${file.name}" is larger than 10 MB. Compress the PDF or paste the key topics instead.`
+          );
+          continue;
+        }
+
         if (isText) {
           const text = await file.text();
           appendedText += (appendedText ? "\n\n" : "") + text;
+        } else if (isImage) {
+          // Compress client-side so even large phone photos stay tiny for Vercel
+          const base64 = await compressImageFile(file, 1600, 0.8);
+          newAttachments.push({
+            name: file.name,
+            mimeType: "image/jpeg",
+            data: base64,
+          });
         } else {
           const buffer = await file.arrayBuffer();
           const bytes = new Uint8Array(buffer);
@@ -515,18 +565,9 @@ export default function BlankCanvasPage() {
             binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
           }
           const base64 = btoa(binary);
-          const mimeType = isPdf
-            ? "application/pdf"
-            : file.type ||
-              (lowerName.endsWith(".png")
-                ? "image/png"
-                : lowerName.endsWith(".webp")
-                ? "image/webp"
-                : "image/jpeg");
-
           newAttachments.push({
             name: file.name,
-            mimeType,
+            mimeType: "application/pdf",
             data: base64,
           });
         }
@@ -657,6 +698,41 @@ export default function BlankCanvasPage() {
       (n) => n.status === "UNLOCKED" && n.id !== selectedNodeId
     ) ?? null;
 
+  async function handleSaveRename() {
+    if (!currentSubject || !isOwnerOfCurrent) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed === currentSubject.title) {
+      setIsRenamingSubject(false);
+      return;
+    }
+
+    setSavingRename(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/subjects/${currentSubject.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: trimmed }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || "Could not rename subject.");
+        return;
+      }
+
+      setSubjects((prev) =>
+        prev.map((s) =>
+          s.id === currentSubject.id ? { ...s, title: data.subject.title } : s
+        )
+      );
+      setIsRenamingSubject(false);
+    } catch {
+      setError("Network error while renaming subject.");
+    } finally {
+      setSavingRename(false);
+    }
+  }
+
   function handleJumpToNode(subjectId: string, nodeId: string) {
     if (isListening) {
       recognitionRef.current?.stop();
@@ -669,6 +745,7 @@ export default function BlankCanvasPage() {
     setExplanation("");
     setShowHint(false);
     setError(null);
+    setIsRenamingSubject(false);
   }
 
   // Export current graph as SVG file
@@ -1089,6 +1166,7 @@ export default function BlankCanvasPage() {
       setShowHint(false);
       setError(null);
       setBridgeError(null);
+      setIsRenamingSubject(false);
       await fetchSubjects();
     } catch {
       setError("Failed to sign out.");
@@ -1239,6 +1317,7 @@ export default function BlankCanvasPage() {
       setLatestFeedback(null);
       setExplanation("");
       setShowHint(false);
+      setIsRenamingSubject(false);
 
       if (fallbackNext) {
         setSelectedSubjectId(fallbackNext.id);
@@ -1389,8 +1468,14 @@ export default function BlankCanvasPage() {
       {/* Top Navbar */}
       <header className="bg-white border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4 print:hidden">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-[#0F294A] text-white flex items-center justify-center font-bold text-sm">
-            BC
+          <div className="w-9 h-9 rounded-lg bg-[#0F294A] flex items-center justify-center shrink-0">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" className="w-7 h-7">
+              <line x1="32" y1="20" x2="17" y2="44" stroke="#94a3b8" strokeWidth="4" strokeLinecap="round" />
+              <line x1="32" y1="20" x2="47" y2="44" stroke="#94a3b8" strokeWidth="4" strokeLinecap="round" />
+              <circle cx="32" cy="19" r="8" fill="#10b981" />
+              <circle cx="17" cy="45" r="7" fill="#ffffff" />
+              <circle cx="47" cy="45" r="7" fill="#ffffff" />
+            </svg>
           </div>
           <div>
             <h1 className="text-lg font-semibold text-[#0F294A] leading-tight">
@@ -1518,13 +1603,13 @@ export default function BlankCanvasPage() {
       <main className="max-w-7xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 print:hidden">
         {/* Overall Mastery Dashboard Strip + Needs Work Filter */}
         {subjects.length > 0 && (
-          <section className="lg:col-span-12 bg-white rounded-2xl border border-slate-200 shadow-sm px-5 py-4 flex flex-col gap-3">
+          <section className="lg:col-span-12 bg-gradient-to-r from-[#123B6D] via-[#1B4E8A] to-[#0F294A] text-white rounded-2xl border border-[#2A5E9E] shadow-lg px-6 py-5 flex flex-col gap-3.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                <span className="text-xs font-semibold uppercase tracking-wide text-sky-200">
                   Overall Progress
                 </span>
-                <span className="text-xs font-bold text-[#0F294A]">
+                <span className="text-xs font-bold text-white">
                   {overallMastered}/{overallTotalNodes} mastered (
                   {overallPercent}%)
                 </span>
@@ -1537,31 +1622,31 @@ export default function BlankCanvasPage() {
                       onClick={() => setShowNeedsWork((prev) => !prev)}
                       className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold border transition ${
                         showNeedsWork
-                          ? "bg-amber-500 text-white border-amber-500"
-                          : "bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100"
+                          ? "bg-amber-400 text-slate-900 border-amber-300"
+                          : "bg-amber-400/15 text-amber-200 border-amber-300/35 hover:bg-amber-400/25"
                       }`}
                     >
                       <Target className="w-3.5 h-3.5" />
                       Needs Work ({needsWorkNodes.length})
                     </button>
-                    <span className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200 rounded-full px-3 py-1 text-xs font-semibold text-amber-800">
-                      <Flame className="w-3.5 h-3.5 text-amber-600" />
+                    <span className="inline-flex items-center gap-1 bg-white/10 border border-white/20 rounded-full px-3 py-1 text-xs font-semibold text-amber-200">
+                      <Flame className="w-3.5 h-3.5 text-amber-300" />
                       {studyStreak}-day streak
                     </span>
-                    <span className="bg-sky-50 border border-sky-200 rounded-full px-3 py-1 text-xs font-semibold text-[#0F294A]">
+                    <span className="bg-sky-400/15 border border-sky-300/30 rounded-full px-3 py-1 text-xs font-semibold text-sky-100">
                       Today: {dailyXP}/{dailyGoal} XP
                     </span>
                   </>
                 )}
-                <span className="bg-emerald-50 border border-emerald-200 rounded-full px-3 py-1 text-xs font-semibold text-emerald-700">
+                <span className="bg-emerald-400/20 border border-emerald-300/35 rounded-full px-3 py-1 text-xs font-semibold text-emerald-200">
                   {overallXP} XP
                 </span>
               </div>
             </div>
 
-            <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+            <div className="w-full h-2.5 bg-white/15 rounded-full overflow-hidden">
               <div
-                className="h-full bg-[#0F294A] transition-all duration-300"
+                className="h-full bg-emerald-400 transition-all duration-500 rounded-full"
                 style={{ width: `${overallPercent}%` }}
               />
             </div>
@@ -1592,19 +1677,20 @@ export default function BlankCanvasPage() {
                       setExplanation("");
                       setShowHint(false);
                       setError(null);
+                      setIsRenamingSubject(false);
                     }}
                     className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
                       isActive
-                        ? "bg-[#0F294A] text-white border-[#0F294A]"
-                        : "bg-slate-50 text-[#0F294A] border-slate-200 hover:bg-slate-100"
+                        ? "bg-white text-[#0F294A] border-white shadow-sm"
+                        : "bg-white/10 text-white border-white/20 hover:bg-white/20"
                     }`}
                   >
                     <span>{subject.title}</span>
                     <span
                       className={`text-[11px] px-1.5 py-0.5 rounded-full ${
                         isActive
-                          ? "bg-white/20 text-white"
-                          : "bg-white text-slate-600 border border-slate-200"
+                          ? "bg-[#0F294A]/10 text-[#0F294A]"
+                          : "bg-white/15 text-sky-100"
                       }`}
                     >
                       {subMastered}/{subTotal}
@@ -1616,9 +1702,9 @@ export default function BlankCanvasPage() {
 
             {/* Needs Work Expanded List */}
             {showNeedsWork && (
-              <div className="pt-2 mt-1 border-t border-slate-100 flex flex-wrap items-center gap-2">
+              <div className="pt-3 mt-1 border-t border-white/15 flex flex-wrap items-center gap-2">
                 {needsWorkNodes.length === 0 ? (
-                  <span className="text-xs text-emerald-700 font-medium">
+                  <span className="text-xs text-emerald-200 font-medium">
                     Every unlocked concept is already at 90+! Great work.
                   </span>
                 ) : (
@@ -1627,10 +1713,10 @@ export default function BlankCanvasPage() {
                       key={n.id}
                       type="button"
                       onClick={() => handleJumpToNode(n.subjectId, n.id)}
-                      className="inline-flex items-center gap-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 rounded-full px-3 py-1 text-xs font-medium transition"
+                      className="inline-flex items-center gap-1.5 bg-white/10 hover:bg-white/20 border border-white/20 text-white rounded-full px-3 py-1 text-xs font-medium transition"
                     >
                       <span className="font-semibold">{n.title}</span>
-                      <span className="text-[10px] text-amber-700">
+                      <span className="text-[10px] text-sky-200">
                         {n.subjectTitle} ·{" "}
                         {n.status === "MASTERED"
                           ? `${n.bestScore}/100`
@@ -1645,23 +1731,78 @@ export default function BlankCanvasPage() {
         )}
 
         {/* Left: Vertical Interactive Prerequisite Graph */}
-        <section className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
-          {/* Single-row graph toolbar */}
-          <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/70">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#0F294A] shrink-0">
-              <BookOpen className="w-4 h-4" />
-              <span className="truncate max-w-[160px]">
-                {currentSubject?.title ?? "Subject Graph"}
-              </span>
+        <section className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 border-t-2 border-t-[#0F294A]/70 shadow-sm overflow-hidden flex flex-col">
+          {/* Clean, non-clipping toolbar with inline rename */}
+          <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-[#0F294A]/10 text-[#0F294A] flex items-center justify-center shrink-0">
+                <BookOpen className="w-3.5 h-3.5" />
+              </div>
+
+              {isRenamingSubject && currentSubject ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") handleSaveRename();
+                      if (e.key === "Escape") setIsRenamingSubject(false);
+                    }}
+                    autoFocus
+                    disabled={savingRename}
+                    className="w-40 text-sm font-semibold text-[#0F294A] bg-white border border-[#0F294A]/40 rounded-md px-2 py-0.5 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingRename}
+                    onClick={handleSaveRename}
+                    title="Save name"
+                    className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingRename}
+                    onClick={() => setIsRenamingSubject(false)}
+                    title="Cancel"
+                    className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-600 transition"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-sm font-semibold text-[#0F294A] truncate max-w-[180px]">
+                    {currentSubject?.title ?? "Subject Graph"}
+                  </span>
+                  {isOwnerOfCurrent && currentSubject && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenameDraft(currentSubject.title);
+                        setIsRenamingSubject(true);
+                      }}
+                      title="Rename subject"
+                      className="inline-flex items-center justify-center w-6 h-6 rounded-md text-slate-400 hover:text-[#0F294A] hover:bg-slate-200/70 transition shrink-0"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
-            <div className="flex items-center gap-1.5 flex-nowrap overflow-x-auto pb-0.5">
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {/* Primary study tools (labeled) */}
               {currentSubject && clozeEligibleNodes.length > 0 && (
                 <button
                   type="button"
                   onClick={() => openClozeQuiz(selectedNodeId)}
-                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1.5 rounded-lg border border-slate-200 shadow-xs transition"
                 >
-                  <Puzzle className="w-3.5 h-3.5" />
+                  <Puzzle className="w-3.5 h-3.5 text-sky-600" />
                   Cloze
                 </button>
               )}
@@ -1669,9 +1810,9 @@ export default function BlankCanvasPage() {
                 <button
                   type="button"
                   onClick={openFlashcards}
-                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1.5 rounded-lg border border-slate-200 shadow-xs transition"
                 >
-                  <Layers className="w-3.5 h-3.5" />
+                  <Layers className="w-3.5 h-3.5 text-indigo-600" />
                   Flashcards
                 </button>
               )}
@@ -1679,21 +1820,25 @@ export default function BlankCanvasPage() {
                 <button
                   type="button"
                   onClick={() => setShowCheatSheetModal(true)}
-                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1.5 rounded-lg border border-slate-200 shadow-xs transition"
                 >
-                  <FileText className="w-3.5 h-3.5" />
+                  <FileText className="w-3.5 h-3.5 text-emerald-600" />
                   Sheet
                 </button>
               )}
+
+              {/* Divider before utility icon buttons */}
+              <div className="h-5 w-px bg-slate-200 mx-0.5 hidden sm:block" />
+
+              {/* Compact utility icons (zero clipping / zero scrollbar) */}
               {currentSubject && currentSubject.nodes.length > 0 && (
                 <button
                   type="button"
                   onClick={handleExportGraphSvg}
                   title="Download graph as SVG"
-                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-white hover:bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 transition"
+                  className="inline-flex items-center justify-center w-8 h-8 text-[#0F294A] bg-white hover:bg-slate-100 rounded-lg border border-slate-200 transition"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  SVG
                 </button>
               )}
               {isOwnerOfCurrent && (
@@ -1703,10 +1848,10 @@ export default function BlankCanvasPage() {
                     setAddNodeError(null);
                     setShowAddNodeModal(true);
                   }}
-                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-[#0F294A] bg-sky-50 hover:bg-sky-100 px-2.5 py-1 rounded-lg border border-sky-200 transition"
+                  title="Add a new node"
+                  className="inline-flex items-center justify-center w-8 h-8 text-[#0F294A] bg-sky-50 hover:bg-sky-100 rounded-lg border border-sky-200 transition"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Add
                 </button>
               )}
               {isOwnerOfCurrent && (
@@ -1714,18 +1859,13 @@ export default function BlankCanvasPage() {
                   type="button"
                   disabled={sharingSubject}
                   onClick={handleToggleShareAndCopy}
-                  className="shrink-0 inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-200 transition"
+                  title={copiedShareLink ? "Share link copied!" : "Copy share link"}
+                  className="inline-flex items-center justify-center w-8 h-8 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition"
                 >
                   {copiedShareLink ? (
-                    <>
-                      <Check className="w-3.5 h-3.5" />
-                      Copied
-                    </>
+                    <Check className="w-3.5 h-3.5" />
                   ) : (
-                    <>
-                      <Share2 className="w-3.5 h-3.5" />
-                      {sharingSubject ? "..." : "Share"}
-                    </>
+                    <Share2 className="w-3.5 h-3.5" />
                   )}
                 </button>
               )}
@@ -1735,10 +1875,9 @@ export default function BlankCanvasPage() {
                   disabled={resetting}
                   onClick={handleResetProgress}
                   title="Reset progress"
-                  className="shrink-0 inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-rose-600 px-2.5 py-1 rounded-lg border border-slate-200 hover:border-rose-200 hover:bg-rose-50 transition"
+                  className="inline-flex items-center justify-center w-8 h-8 text-slate-500 hover:text-rose-600 bg-white hover:bg-rose-50 rounded-lg border border-slate-200 hover:border-rose-200 transition"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  {resetting ? "..." : "Reset"}
+                  <RotateCcw className={`w-3.5 h-3.5 ${resetting ? "animate-spin" : ""}`} />
                 </button>
               )}
               {isOwnerOfCurrent && currentSubject && (
@@ -1747,20 +1886,20 @@ export default function BlankCanvasPage() {
                   disabled={deletingSubject}
                   onClick={handleDeleteSubject}
                   title="Delete graph"
-                  className="shrink-0 inline-flex items-center gap-1 text-xs font-medium text-rose-600 hover:text-rose-700 px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50/60 hover:bg-rose-50 transition"
+                  className="inline-flex items-center justify-center w-8 h-8 text-rose-600 hover:text-rose-700 bg-rose-50/70 hover:bg-rose-100 rounded-lg border border-rose-200 transition"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  {deletingSubject ? "..." : "Delete"}
                 </button>
               )}
             </div>
           </div>
 
-          <div className="relative p-4 flex-1 min-h-[540px] flex items-center justify-center overflow-x-auto bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:20px_20px]">
+          {/* Interactive SVG Canvas */}
+          <div className="relative p-5 flex-1 min-h-[540px] flex items-center justify-center overflow-x-auto bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:20px_20px]">
             {currentSubject ? (() => {
               const count = currentSubject.nodes.length;
-              const vW = 224;
-              const vH = 74;
+              const vW = 232;
+              const vH = 82;
 
               const coords: Record<string, { x: number; y: number }> = {};
               const viewW = 640;
@@ -1824,6 +1963,12 @@ export default function BlankCanvasPage() {
                   className="w-full max-w-[640px] h-full mx-auto"
                 >
                   <defs>
+                    <filter id="node-shadow" x="-10%" y="-10%" width="120%" height="130%">
+                      <feDropShadow dx="0" dy="3" stdDeviation="4" floodColor="#0F294A" floodOpacity="0.08" />
+                    </filter>
+                    <filter id="node-shadow-selected" x="-12%" y="-12%" width="124%" height="135%">
+                      <feDropShadow dx="0" dy="6" stdDeviation="7" floodColor="#0F294A" floodOpacity="0.16" />
+                    </filter>
                     <marker
                       id="arrow-active"
                       markerWidth="8"
@@ -1875,13 +2020,13 @@ export default function BlankCanvasPage() {
                     );
                   })}
 
-                  {/* Nodes */}
+                  {/* Elevated Nodes */}
                   {currentSubject.nodes.map((node) => {
                     const pos = coords[node.id] || { x: node.x, y: node.y };
                     const isSelected = node.id === selectedNodeId;
                     const fill =
                       node.status === "MASTERED"
-                        ? "#ecfdf5"
+                        ? "#f0fdf4"
                         : node.status === "UNLOCKED"
                         ? "#ffffff"
                         : "#f1f5f9";
@@ -1890,13 +2035,25 @@ export default function BlankCanvasPage() {
                       : node.status === "MASTERED"
                       ? "#10b981"
                       : node.status === "UNLOCKED"
-                      ? "#64748b"
+                      ? "#94a3b8"
                       : "#cbd5e1";
-                    const badgeColor =
+                    const pillBg =
+                      node.status === "MASTERED"
+                        ? "#d1fae5"
+                        : node.status === "UNLOCKED"
+                        ? "#e0f2fe"
+                        : "#e2e8f0";
+                    const pillText =
+                      node.status === "MASTERED"
+                        ? "#047857"
+                        : node.status === "UNLOCKED"
+                        ? "#0F294A"
+                        : "#64748b";
+                    const dotColor =
                       node.status === "MASTERED"
                         ? "#10b981"
                         : node.status === "UNLOCKED"
-                        ? "#0F294A"
+                        ? "#0284c7"
                         : "#94a3b8";
 
                     return (
@@ -1904,44 +2061,62 @@ export default function BlankCanvasPage() {
                         key={node.id}
                         transform={`translate(${pos.x - vW / 2}, ${pos.y - vH / 2})`}
                         onClick={() => handleJumpToNode(currentSubject.id, node.id)}
+                        filter={
+                          isSelected
+                            ? "url(#node-shadow-selected)"
+                            : node.status !== "LOCKED"
+                            ? "url(#node-shadow)"
+                            : undefined
+                        }
                         className="cursor-pointer transition-opacity hover:opacity-95"
                       >
+                        {isSelected && (
+                          <rect
+                            x="-4"
+                            y="-4"
+                            width={vW + 8}
+                            height={vH + 8}
+                            rx="16"
+                            fill="none"
+                            stroke="#38bdf8"
+                            strokeOpacity="0.45"
+                            strokeWidth="2.5"
+                          />
+                        )}
                         <rect
                           width={vW}
                           height={vH}
-                          rx="12"
+                          rx="13"
                           fill={fill}
                           stroke={stroke}
-                          strokeWidth={isSelected ? 3 : 2}
+                          strokeWidth={isSelected ? 2.5 : 1.75}
                         />
-                        <circle cx="17" cy="21" r="4.5" fill={badgeColor} />
+                        {/* Status Pill */}
+                        <rect x="12" y="12" width="76" height="18" rx="9" fill={pillBg} />
+                        <circle cx="21" cy="21" r="3.2" fill={dotColor} />
                         <text
-                          x="27"
-                          y="24"
-                          className="text-[10px] font-semibold uppercase tracking-wide"
-                          fill={
-                            node.status === "MASTERED"
-                              ? "#047857"
-                              : node.status === "UNLOCKED"
-                              ? "#0F294A"
-                              : "#64748b"
-                          }
+                          x="29"
+                          y="24.5"
+                          className="text-[8.5px] font-bold uppercase tracking-wide"
+                          fill={pillText}
                         >
                           {node.status}
                         </text>
+                        {/* Title */}
                         <text
-                          x="12"
-                          y="46"
-                          className="text-[12px] font-semibold"
+                          x="13"
+                          y="49"
+                          className="text-[12.5px] font-semibold"
                           fill="#0F172A"
                         >
-                          {node.title.length > 28
-                            ? node.title.slice(0, 28) + "…"
+                          {node.title.length > 26
+                            ? node.title.slice(0, 26) + "…"
                             : node.title}
                         </text>
+                        {/* XP footer */}
                         <text
-                          x="12"
-                          y="63"
+                          x="13"
+                          y="67"
                           className="text-[10px] font-medium"
                           fill="#64748b"
                         >
@@ -1987,7 +2162,7 @@ export default function BlankCanvasPage() {
         </section>
 
         {/* Right: Explain-It-Back & LinkLab Drawer */}
-        <section className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 shadow-sm p-6 flex flex-col gap-5">
+        <section className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 border-t-2 border-t-[#0F294A]/70 shadow-sm p-6 flex flex-col gap-5">
           {/* Tab Switcher */}
           <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
             <button
@@ -2136,8 +2311,14 @@ export default function BlankCanvasPage() {
                       <textarea
                         value={explanation}
                         onChange={(e) => setExplanation(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            handleGrade();
+                          }
+                        }}
                         rows={5}
-                        placeholder="Explain it like you're teaching a friend before an exam..."
+                        placeholder="Explain it like you're teaching a friend before an exam... (Ctrl+Enter to submit)"
                         className="w-full rounded-xl border border-slate-300 px-3.5 py-3 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0F294A]/20 focus:border-[#0F294A]"
                       />
                     </div>
@@ -3319,8 +3500,7 @@ export default function BlankCanvasPage() {
               </h2>
               <p className="text-xs text-slate-500 mt-1">
                 Enter any subject, paste notes, or upload up to 5 syllabus PDFs
-                or images—Gemini will build a prerequisite path tailored to your
-                chosen size.
+                or images—images are compressed automatically.
               </p>
             </div>
 
@@ -3385,15 +3565,23 @@ export default function BlankCanvasPage() {
                 </div>
 
                 {genFiles.length > 0 && (
-                  <div className="mb-2 space-y-1.5 max-h-28 overflow-y-auto pr-1">
+                  <div className="mb-2 space-y-1.5 max-h-36 overflow-y-auto pr-1">
                     {genFiles.map((file, idx) => (
                       <div
                         key={`${file.name}-${idx}`}
-                        className="flex items-center justify-between gap-2 bg-sky-50 border border-sky-200 rounded-xl px-3 py-1.5 text-xs text-[#0F294A]"
+                        className="flex items-center justify-between gap-2 bg-sky-50 border border-sky-200 rounded-xl px-2.5 py-1.5 text-xs text-[#0F294A]"
                       >
-                        <span className="inline-flex items-center gap-1.5 truncate font-medium">
-                          <FileText className="w-3.5 h-3.5 shrink-0" />
-                          {file.name}
+                        <span className="inline-flex items-center gap-2 truncate font-medium">
+                          {file.mimeType.startsWith("image/") ? (
+                            <img
+                              src={`data:${file.mimeType};base64,${file.data}`}
+                              alt={file.name}
+                              className="w-7 h-7 rounded-md object-cover border border-sky-200 shrink-0"
+                            />
+                          ) : (
+                            <FileText className="w-4 h-4 shrink-0" />
+                          )}
+                          <span className="truncate">{file.name}</span>
                         </span>
                         <button
                           type="button"
@@ -3466,8 +3654,14 @@ export default function BlankCanvasPage() {
             </button>
 
             <div className="mb-5">
-              <div className="w-9 h-9 rounded-lg bg-[#0F294A] text-white flex items-center justify-center font-bold text-sm mb-3">
-                BC
+              <div className="w-9 h-9 rounded-lg bg-[#0F294A] flex items-center justify-center shrink-0">
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" className="w-7 h-7">
+                  <line x1="32" y1="20" x2="17" y2="44" stroke="#94a3b8" strokeWidth="4" strokeLinecap="round" />
+                  <line x1="32" y1="20" x2="47" y2="44" stroke="#94a3b8" strokeWidth="4" strokeLinecap="round" />
+                  <circle cx="32" cy="19" r="8" fill="#10b981" />
+                  <circle cx="17" cy="45" r="7" fill="#ffffff" />
+                  <circle cx="47" cy="45" r="7" fill="#ffffff" />
+                </svg>
               </div>
               <h2 className="text-lg font-semibold text-[#0F294A]">
                 {authMode === "login"
