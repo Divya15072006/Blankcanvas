@@ -84,4 +84,4 @@ This project is built for educational and portfolio purposes.
 
 Paste it into `README.md`, save, and run:
 ```bash
-git add README.md && git commit -m "docs: add complete README" ; git push origin master
+git add README.md ; git commit -m "docs: add complete README" ; git push origin master
