@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
+import { NodeStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
 
@@ -42,7 +43,7 @@ async function gradeWithFallback(
     }
   }
 
-  throw lastError ?? new Error("All Gemini models failed to respond.");
+  throw lastError ?? new Error("All grading models failed to respond.");
 }
 
 export async function POST(req: Request) {
@@ -80,7 +81,7 @@ export async function POST(req: Request) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       return NextResponse.json(
-        { error: "GEMINI_API_KEY is not configured on the server." },
+        { error: "Grading service is not configured on the server." },
         { status: 500 }
       );
     }
@@ -135,7 +136,7 @@ Return ONLY valid JSON matching this exact shape:
       };
     } catch {
       return NextResponse.json(
-        { error: "Received an unreadable response from Gemini. Please try again." },
+        { error: "Received an unreadable grading response. Please try again." },
         { status: 502 }
       );
     }
@@ -155,42 +156,95 @@ Return ONLY valid JSON matching this exact shape:
       },
     });
 
-    // Update node status & bestScore if passed
-    const newBestScore = Math.max(node.bestScore ?? 0, parsed.score);
+    // Read existing per-user progress for this node
+    const existingProgress = await prisma.userNodeProgress.findUnique({
+      where: {
+        userId_nodeId: {
+          userId: session.userId,
+          nodeId: node.id,
+        },
+      },
+    });
+
+    const newBestScore = Math.max(existingProgress?.bestScore ?? 0, parsed.score);
     const unlockedNodeIds: string[] = [];
 
     if (parsed.passed) {
-      await prisma.conceptNode.update({
-        where: { id: node.id },
-        data: {
-          status: "MASTERED",
+      // Mark current node MASTERED in userNodeProgress
+      await prisma.userNodeProgress.upsert({
+        where: {
+          userId_nodeId: {
+            userId: session.userId,
+            nodeId: node.id,
+          },
+        },
+        update: {
+          status: NodeStatus.MASTERED,
+          bestScore: newBestScore,
+        },
+        create: {
+          userId: session.userId,
+          nodeId: node.id,
+          status: NodeStatus.MASTERED,
           bestScore: newBestScore,
         },
       });
 
-      // Find outgoing edges to unlock dependent nodes
+      // Find outgoing edges to unlock dependent nodes for this user
       const outgoing = await prisma.conceptEdge.findMany({
         where: { fromNodeId: node.id },
         select: { toNodeId: true },
       });
 
       for (const edge of outgoing) {
-        const target = await prisma.conceptNode.findUnique({
-          where: { id: edge.toNodeId },
-          select: { id: true, status: true },
+        const targetProgress = await prisma.userNodeProgress.findUnique({
+          where: {
+            userId_nodeId: {
+              userId: session.userId,
+              nodeId: edge.toNodeId,
+            },
+          },
+          select: { status: true },
         });
-        if (target && target.status === "LOCKED") {
-          await prisma.conceptNode.update({
-            where: { id: target.id },
-            data: { status: "UNLOCKED" },
+
+        if (!targetProgress || targetProgress.status === NodeStatus.LOCKED) {
+          await prisma.userNodeProgress.upsert({
+            where: {
+              userId_nodeId: {
+                userId: session.userId,
+                nodeId: edge.toNodeId,
+              },
+            },
+            update: {
+              status: NodeStatus.UNLOCKED,
+            },
+            create: {
+              userId: session.userId,
+              nodeId: edge.toNodeId,
+              status: NodeStatus.UNLOCKED,
+              bestScore: 0,
+            },
           });
-          unlockedNodeIds.push(target.id);
+          unlockedNodeIds.push(edge.toNodeId);
         }
       }
-    } else if (newBestScore !== node.bestScore) {
-      await prisma.conceptNode.update({
-        where: { id: node.id },
-        data: { bestScore: newBestScore },
+    } else if (newBestScore !== (existingProgress?.bestScore ?? 0)) {
+      await prisma.userNodeProgress.upsert({
+        where: {
+          userId_nodeId: {
+            userId: session.userId,
+            nodeId: node.id,
+          },
+        },
+        update: {
+          bestScore: newBestScore,
+        },
+        create: {
+          userId: session.userId,
+          nodeId: node.id,
+          status: existingProgress?.status ?? NodeStatus.UNLOCKED,
+          bestScore: newBestScore,
+        },
       });
     }
 
@@ -210,7 +264,7 @@ Return ONLY valid JSON matching this exact shape:
       return NextResponse.json(
         {
           error:
-            "AI grading is temporarily busy. Please wait a few seconds and try again.",
+            "Grading is temporarily busy. Please wait a few seconds and try again.",
         },
         { status: 429 }
       );
@@ -219,7 +273,7 @@ Return ONLY valid JSON matching this exact shape:
     return NextResponse.json(
       {
         error:
-          "Could not reach Gemini right now. Please try submitting your explanation again.",
+          "Could not evaluate your explanation right now. Please try submitting again.",
       },
       { status: 503 }
     );

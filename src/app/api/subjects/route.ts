@@ -3,21 +3,33 @@ import { NodeStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
 
-
 export async function GET() {
   try {
     const session = await getSession();
 
-    const subjects = await prisma.subject.findMany({
-      where: session ? { ownerId: session.userId } : { ownerId: null },
-      orderBy: { createdAt: "asc" },
-      include: {
-        nodes: {
-          orderBy: { orderIndex: "asc" },
+    const [subjects, progressRows, attemptRows] = await Promise.all([
+      prisma.subject.findMany({
+        where: session ? { ownerId: session.userId } : { ownerId: null },
+        orderBy: { createdAt: "asc" },
+        include: {
+          nodes: {
+            orderBy: { orderIndex: "asc" },
+          },
+          edges: true,
         },
-        edges: true,
-      },
-    });
+      }),
+      session
+        ? prisma.userNodeProgress.findMany({
+            where: { userId: session.userId },
+          })
+        : Promise.resolve([]),
+      session
+        ? prisma.explanationAttempt.findMany({
+            where: { userId: session.userId },
+            orderBy: { createdAt: "desc" },
+          })
+        : Promise.resolve([]),
+    ]);
 
     const progressMap = new Map<
       string,
@@ -39,17 +51,10 @@ export async function GET() {
     >();
 
     if (session) {
-      const progressRows = await prisma.userNodeProgress.findMany({
-        where: { userId: session.userId },
-      });
       progressRows.forEach((p) => {
         progressMap.set(p.nodeId, { status: p.status, bestScore: p.bestScore });
       });
 
-      const attemptRows = await prisma.explanationAttempt.findMany({
-        where: { userId: session.userId },
-        orderBy: { createdAt: "desc" },
-      });
       attemptRows.forEach((a) => {
         const list = attemptsMap.get(a.nodeId) ?? [];
         list.push({

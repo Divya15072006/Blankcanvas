@@ -148,13 +148,13 @@ const GENERATE_STEPS = [
   "Reading your syllabus...",
   "Designing concept path...",
   "Writing plain-English prompts...",
-  "Adding domain key terms...",
+  "Finalizing your graph...",
 ];
 
 const GRADE_STEPS = [
-  "Reading your explanation...",
-  "Checking key terms...",
-  "Scoring with Gemini...",
+ "Evaluating your answer...",
+  "Reviewing your explanation...",
+  "Preparing feedback...",
 ];
 
 async function compressImageFile(

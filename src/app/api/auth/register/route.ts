@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
@@ -36,50 +37,51 @@ export async function POST(req: Request) {
 
     const passwordHash = await bcrypt.hash(password, 10);
 
-    const user = await prisma.$transaction(async (tx) => {
-      const createdUser = await tx.user.create({
-        data: {
-          name,
-          email,
-          passwordHash,
-        },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-        },
-      });
-
-      // Find global starter templates (ownerId: null) and clone them for this user
-      const starterSubjects = await tx.subject.findMany({
-        where: { ownerId: null },
-        include: {
-          nodes: { orderBy: { orderIndex: "asc" } },
-          edges: true,
-        },
-      });
-
-      const userTag = createdUser.id.slice(-6);
-      const timeTag = Date.now().toString(36);
-
-      for (const template of starterSubjects) {
-        const clonedSubject = await tx.subject.create({
+    const user = await prisma.$transaction(
+      async (tx) => {
+        const createdUser = await tx.user.create({
           data: {
-            slug: `${template.slug}-${userTag}-${timeTag}`,
-            title: template.title,
-            description: template.description,
-            ownerId: createdUser.id,
-            isPublic: false,
+            name,
+            email,
+            passwordHash,
+          },
+          select: {
+            id: true,
+            name: true,
+            email: true,
           },
         });
 
-        // Map old template node IDs -> new cloned node IDs so edges point correctly
-        const nodeIdMap = new Map<string, string>();
+        // Find global starter templates (ownerId: null) and clone them for this user
+        const starterSubjects = await tx.subject.findMany({
+          where: { ownerId: null },
+          include: {
+            nodes: { orderBy: { orderIndex: "asc" } },
+            edges: true,
+          },
+        });
 
-        for (let i = 0; i < template.nodes.length; i++) {
-          const node = template.nodes[i];
-          const clonedNode = await tx.conceptNode.create({
+        const userTag = createdUser.id.slice(-6);
+        const timeTag = Date.now().toString(36);
+
+        for (const template of starterSubjects) {
+          const clonedSubject = await tx.subject.create({
             data: {
+              slug: `${template.slug}-${userTag}-${timeTag}`,
+              title: template.title,
+              description: template.description,
+              ownerId: createdUser.id,
+              isPublic: false,
+            },
+          });
+
+          // Pre-generate node IDs so we can batch-insert both nodes and edges
+          const nodeIdMap = new Map<string, string>();
+          const nodesToCreate = template.nodes.map((node, i) => {
+            const newId = crypto.randomUUID();
+            nodeIdMap.set(node.id, newId);
+            return {
+              id: newId,
               subjectId: clonedSubject.id,
               slug: node.slug,
               title: node.title,
@@ -92,28 +94,46 @@ export async function POST(req: Request) {
               bestScore: 0,
               xpReward: node.xpReward,
               orderIndex: node.orderIndex,
-            },
+            };
           });
-          nodeIdMap.set(node.id, clonedNode.id);
-        }
 
-        for (const edge of template.edges) {
-          const newFromId = nodeIdMap.get(edge.fromNodeId);
-          const newToId = nodeIdMap.get(edge.toNodeId);
-          if (newFromId && newToId) {
-            await tx.conceptEdge.create({
-              data: {
+          if (nodesToCreate.length > 0) {
+            await tx.conceptNode.createMany({ data: nodesToCreate });
+          }
+
+          const edgesToCreate = template.edges
+            .map((edge) => {
+              const newFromId = nodeIdMap.get(edge.fromNodeId);
+              const newToId = nodeIdMap.get(edge.toNodeId);
+              if (!newFromId || !newToId) return null;
+              return {
                 subjectId: clonedSubject.id,
                 fromNodeId: newFromId,
                 toNodeId: newToId,
-              },
-            });
+              };
+            })
+            .filter(
+              (
+                edge
+              ): edge is {
+                subjectId: string;
+                fromNodeId: string;
+                toNodeId: string;
+              } => edge !== null
+            );
+
+          if (edgesToCreate.length > 0) {
+            await tx.conceptEdge.createMany({ data: edgesToCreate });
           }
         }
-      }
 
-      return createdUser;
-    });
+        return createdUser;
+      },
+      {
+        maxWait: 10000,
+        timeout: 20000,
+      }
+    );
 
     await createSession({
       userId: user.id,
