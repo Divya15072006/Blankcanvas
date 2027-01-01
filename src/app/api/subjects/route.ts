@@ -94,7 +94,7 @@ export async function GET() {
           keyTerms: node.keyTerms,
           x: node.x,
           y: node.y,
-          status: session ? userProgress?.status ?? defaultStatus : node.status,
+          status: session ? userProgress?.status ?? defaultStatus : defaultStatus,
           bestScore: session ? userProgress?.bestScore ?? 0 : 0,
           xpReward: node.xpReward,
           attempts: session ? attemptsMap.get(node.id) ?? [] : [],
